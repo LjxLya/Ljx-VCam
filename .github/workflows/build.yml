@@ -2,7 +2,7 @@ name: Build VCam DEB packages
 
 on:
   push:
-    branches: ["main", "master", "feat/**"]
+    branches: ["main", "master", "feat/**", "Hermes"]
   pull_request:
     branches: ["main", "master"]
   workflow_dispatch:

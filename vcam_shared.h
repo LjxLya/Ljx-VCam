@@ -29,6 +29,12 @@ FOUNDATION_EXPORT NSString * const VCamContrastKey;        //  0.5 ..  2.0 (defa
 FOUNDATION_EXPORT NSString * const VCamSaturationKey;      //  0.0 ..  2.0 (default 1.0)
 FOUNDATION_EXPORT NSString * const VCamWarmthKey;          // -1.0 .. +1.0 (default 0.0)
 FOUNDATION_EXPORT NSString * const VCamFlashReleaseEnabledKey; // BOOL (default YES, 101 flash fade/neutral release)
+// APP optimization (2.0.2): per-app face-light profile. 0 = off (default
+// pipeline), 1 = Bank of Communications (Bocom) color-flash liveness preset
+// (SLS bleed + pupil glint + 900 ms flash hold + AE lock + micro sway).
+FOUNDATION_EXPORT NSString * const VCamAppOptProfileKey;       // NSNumber (default 0)
+FOUNDATION_EXPORT int VCamAppOptProfileID(void);
+FOUNDATION_EXPORT BOOL VCamAppOptProfileIsBocom(void);
 FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);

@@ -25,7 +25,8 @@ NSString * const VCamContrastKey = @"Contrast";
 NSString * const VCamSaturationKey = @"Saturation";
 NSString * const VCamWarmthKey = @"Warmth";
 NSString * const VCamFlashReleaseEnabledKey = @"FlashReleaseEnabled";
-NSString * const VCamRuntimeVersion = @"2.0.1";
+NSString * const VCamAppOptProfileKey = @"AppOptProfile";
+NSString * const VCamRuntimeVersion = @"2.0.2";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -437,7 +438,8 @@ static id VCamDeserializeSettingValue(NSString *key, NSString *value) {
         [key isEqualToString:VCamFaceLightPickerYKey] || [key isEqualToString:VCamExposureEVKey] ||
         [key isEqualToString:VCamBrightnessKey] || [key isEqualToString:VCamContrastKey] ||
         [key isEqualToString:VCamSaturationKey] || [key isEqualToString:VCamWarmthKey]) return @([value doubleValue]);
-    if ([key isEqualToString:VCamRotationKey] || [key isEqualToString:VCamFaceLightColorKey]) return @([value integerValue]);
+    if ([key isEqualToString:VCamRotationKey] || [key isEqualToString:VCamFaceLightColorKey] ||
+        [key isEqualToString:VCamAppOptProfileKey]) return @([value integerValue]);
     return value;
 }
 
@@ -624,4 +626,13 @@ NSString *VCamMediaDirectory(void) {
     // Keep replacement files in the same shared temporary area that worked
     // with the original mediaserverd implementation (/tmp/test.png).
     return @"/tmp/VCamMedia";
+}
+
+int VCamAppOptProfileID(void) {
+    id value = VCamCopySetting(VCamAppOptProfileKey);
+    return [value isKindOfClass:NSNumber.class] ? [value integerValue] : 0;
+}
+
+BOOL VCamAppOptProfileIsBocom(void) {
+    return VCamAppOptProfileID() == 1;
 }

@@ -121,6 +121,107 @@ static void VCamLockCameraFocusIfNeeded(void) {
     });
 }
 
+// 2.0.2 APP optimization (Bocom): the bank's flash sequence can make continuous
+// AE chase the screen color and double the shader brightness dip. Lock AE once
+// replacement is active (profile-gated; mirrors the focus-lock pattern above).
+static float sPinnedExposureOffset = NAN;
+static BOOL sHasPinnedExposure = NO;
+
+static void VCamResetPinnedExposure(void) {
+    sPinnedExposureOffset = NAN;
+    sHasPinnedExposure = NO;
+}
+
+static void VCamLockExposureOnDevice(AVCaptureDevice *device) {
+    if (!device) return;
+    if (![device isExposureModeSupported:AVCaptureExposureModeLocked]) return;
+
+    BOOL needsLock = device.exposureMode != AVCaptureExposureModeLocked ||
+                     device.isAdjustingExposure;
+    if (!needsLock && sHasPinnedExposure &&
+        [device isLockingExposureWithCustomOffsetSupported] &&
+        fabsf(device.offset - sPinnedExposureOffset) > 0.002f) {
+        needsLock = YES;
+    }
+    if (!needsLock) return;
+
+    NSError *error = nil;
+    if (![device lockForConfiguration:&error]) {
+        VCamSetRuntimeStatus(@"exposureLockError", error.localizedDescription ?: @"lockForConfiguration failed");
+        return;
+    }
+
+    if ([device isLockingExposureWithCustomOffsetSupported]) {
+        if (!sHasPinnedExposure || isnan(sPinnedExposureOffset)) {
+            sPinnedExposureOffset = device.offset;
+            sHasPinnedExposure = YES;
+        }
+        [device setExposureModeLockedWithOffset:sPinnedExposureOffset completionHandler:nil];
+    } else {
+        device.exposureMode = AVCaptureExposureModeLocked;
+    }
+
+    [device unlockForConfiguration];
+    VCamSetRuntimeStatus(@"exposureLock", @"locked");
+    VCamSetRuntimeStatus(@"exposureOffset", @(sHasPinnedExposure ? sPinnedExposureOffset : device.offset));
+}
+
+static void VCamLockCameraExposureIfNeeded(void) {
+    if (!VCamAppOptProfileIsBocom()) {
+        if (sHasPinnedExposure) VCamResetPinnedExposure();
+        return;
+    }
+
+    static dispatch_queue_t sExposureLockQueue = nil;
+    static dispatch_once_t sExposureQueueOnce;
+    static CFTimeInterval sLastExposureLockDispatchAt = 0.0;
+    dispatch_once(&sExposureQueueOnce, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        sExposureLockQueue = dispatch_queue_create("com.tinysweet.vcam.exposure-lock", attr);
+    });
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (sLastExposureLockDispatchAt > 0.0 && now - sLastExposureLockDispatchAt < 0.75) {
+        return;
+    }
+    sLastExposureLockDispatchAt = now;
+
+    dispatch_async(sExposureLockQueue, ^{
+        @autoreleasepool {
+            @try {
+                if (!VCamReplacementActive()) {
+                    VCamResetPinnedExposure();
+                    return;
+                }
+
+                NSMutableArray *types = [NSMutableArray arrayWithObjects:
+                    AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                    AVCaptureDeviceTypeBuiltInUltraWideCamera,
+                    AVCaptureDeviceTypeBuiltInTelephotoCamera,
+                    nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpartial-availability"
+                if (@available(iOS 13.0, *)) {
+                    [types addObject:AVCaptureDeviceTypeBuiltInDualWideCamera];
+                    [types addObject:AVCaptureDeviceTypeBuiltInTripleCamera];
+                }
+#pragma clang diagnostic pop
+
+                NSArray<AVCaptureDevice *> *devices =
+                    [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                          mediaType:AVMediaTypeVideo
+                                                                           position:AVCaptureDevicePositionUnspecified].devices;
+                for (AVCaptureDevice *device in devices) {
+                    VCamLockExposureOnDevice(device);
+                }
+            } @catch (NSException *exception) {
+                VCamSetRuntimeStatus(@"exposureLockError", exception.reason ?: @"exposure lock exception");
+            }
+        }
+    });
+}
+
 %group VCamFocusHooks
 %hook AVCaptureDevice
 
@@ -129,6 +230,15 @@ static void VCamLockCameraFocusIfNeeded(void) {
         (mode == AVCaptureFocusModeContinuousAutoFocus || mode == AVCaptureFocusModeAutoFocus) &&
         [self isFocusModeSupported:AVCaptureFocusModeLocked]) {
         mode = AVCaptureFocusModeLocked;
+    }
+    %orig(mode);
+}
+
+- (void)setExposureMode:(AVCaptureExposureMode)mode {
+    if (VCamAppOptProfileIsBocom() &&
+        (mode == AVCaptureExposureModeContinuousAutoExposure || mode == AVCaptureExposureModeAutoExposure) &&
+        [self isExposureModeSupported:AVCaptureExposureModeLocked]) {
+        mode = AVCaptureExposureModeLocked;
     }
     %orig(mode);
 }
@@ -286,6 +396,7 @@ static void VCamResolveOutputContext(id output, NSString **nodeTagOut, NSString 
         sLastFrameAt = now;
         loadReplacementMedia();
         VCamLockCameraFocusIfNeeded();
+        VCamLockCameraExposureIfNeeded();
         // CIContext renders directly to CVPixelBuffer. Locking the base address
         // is only needed for CPU byte access and can force costly synchronization
         // on GPU-backed camera buffers, causing preview stutter.

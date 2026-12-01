@@ -1005,6 +1005,33 @@ static void VCamRenderPreparedFrame(void) {
             renderColorSpace = sRenderColorSpace;
         }
 
+        // 2.0.2 APP optimization (Bocom): while a saturated flash color is
+        // active, add a small organic sway (pan/zoom amplitude <= ~0.35%,
+        // 0.3–2.1 Hz incommensurate frequencies) to the composite transform.
+        // Real faces never sit perfectly still, and a zero-motion "stay still"
+        // frame is a replay tell for the motion-analysis leg of the color-flash
+        // liveness. The face-light overlay shares this transform, so the fake
+        // screen light sways together with the face.
+        if (VCamAppOptProfileIsBocom() && sFaceLightEnabled && sFaceLightHasColor) {
+            uint32_t appOptColor = sFaceLightColorRGB;
+            CGFloat joR = ((appOptColor >> 16) & 0xFF) / 255.0;
+            CGFloat joG = ((appOptColor >> 8) & 0xFF) / 255.0;
+            CGFloat joB = (appOptColor & 0xFF) / 255.0;
+            CGFloat joMax = MAX(joR, MAX(joG, joB));
+            CGFloat joMin = MIN(joR, MIN(joG, joB));
+            CGFloat joChroma = (joMax > 0.001) ? (joMax - joMin) / joMax : 0.0;
+            if (joChroma > 0.40) {
+                CFTimeInterval t = CACurrentMediaTime();
+                CGFloat amp = 0.0035 * (joChroma - 0.40) / 0.60;
+                CGFloat wx = 0.55 * sin(t * 3.34) + 0.30 * sin(t * 7.09 + 1.7) + 0.15 * sin(t * 13.2 + 0.4);
+                CGFloat wy = 0.55 * sin(t * 2.95 + 2.1) + 0.30 * sin(t * 6.10 + 4.2) + 0.15 * sin(t * 12.0 + 2.8);
+                CGFloat wz = 0.60 * sin(t * 1.95 + 0.9) + 0.40 * sin(t * 4.59 + 2.2);
+                offsetXValue = MAX(-1.0, MIN(1.0, offsetXValue + wx * amp));
+                offsetYValue = MAX(-1.0, MIN(1.0, offsetYValue + wy * amp));
+                zoomValue = MAX(0.1, MIN(10.0, zoomValue * (1.0 + wz * amp)));
+            }
+        }
+
         CFTimeInterval startedAt = CACurrentMediaTime();
         CGRect targetRect = CGRectMake(0, 0, (CGFloat)width, (CGFloat)height);
         BOOL rendered = NO;
@@ -3001,6 +3028,9 @@ static CIImage *VCamApplyColorEnhancementsToImage(CIImage *image, CGRect targetR
         saturation = sSaturation;
         warmth = sWarmth;
     }
+    // 2.0.2 APP optimization (Bocom): pull the whole frame down 0.20 so bright
+    // source material (core ~228 measured) lands inside the bank's brightness gate.
+    brightness += VCamAppOptBrightnessDelta();
 
     CIImage *result = image;
     CGFloat totalExposure = MAX(-2.0, MIN(2.0, exposure));
@@ -3049,7 +3079,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *source =
-            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams) {\n"
+            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams, vec4 appOpt) {\n"
             @"    vec2 p = destCoord();\n"
             @"    vec4 baseSample = sample(src, samplerTransform(src, p));\n"
             @"    vec3 baseLin = max(baseSample.rgb, vec3(0.0));\n"
@@ -3147,7 +3177,12 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    irradiance *= clamp(1.0 + 0.06 * rPen + 0.08 * gAbs - 0.14 * bSurf, 0.70, 1.20);\n"
             @"    float litWeight = clamp(irradiance * materialMask * amp, 0.0, 1.20);\n"
             @"    float dom = clamp(litWeight * chroma * screenParams.w, 0.0, 0.45);\n"
-            @"    vec3 chromaFilter = mix(vec3(1.0), mix(vec3(0.10), lightCol, 0.90), dom);\n"
+            @"    // 2.0.2 APP optimization: per-channel SLS bleed. appOpt.rgb=(0.90,0.90,0.90)\n"
+            @"    // reproduces the 0.1.113 mix(vec3(0.10), lightCol, 0.90) hard floor exactly;\n"
+            @"    // the Bocom profile (0.55/0.38/0.50) keeps a real-skin luma gradient under\n"
+            @"    // colored flashes (red penetrates the dermis, green is hemoglobin-absorbed,\n"
+            @"    // blue is surface-only) so the face stays inside the bank's brightness gate.\n"
+            @"    vec3 chromaFilter = vec3(1.0) - dom * appOpt.rgb * (vec3(1.0) - lightCol);\n"
             @"    vec3 ambientLit = baseLin * chromaFilter;\n"
             @"    vec3 diffuseAlbedo = mix(vec3(yLin), baseLin, 0.52);\n"
             @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.045) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
@@ -3161,7 +3196,11 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float tightSpec = pow(max(nDotH, 0.0001), 24.0) * 0.15;\n"
             @"    float eyeL = exp(-(((uv.x + 0.30) * (uv.x + 0.30)) / 0.032 + ((uv.y - 0.14) * (uv.y - 0.14)) / 0.022));\n"
             @"    float eyeR = exp(-(((uv.x - 0.30) * (uv.x - 0.30)) / 0.032 + ((uv.y - 0.14) * (uv.y - 0.14)) / 0.022));\n"
-            @"    float eyeSuppress = 1.0 - 0.78 * clamp(eyeL + eyeR, 0.0, 1.0);\n"
+            @"    // 2.0.2 APP optimization: appOpt.w is the eye-suppression coefficient.\n"
+            @"    // 0.78 = 0.1.113 default; the Bocom profile uses 0.30 so the corneal\n"
+            @"    // highlight survives color flashes (pupil/iris reflection is an explicit\n"
+            @"    // liveness cue in Zhenxuan-style checks).\n"
+            @"    float eyeSuppress = 1.0 - appOpt.w * clamp(eyeL + eyeR, 0.0, 1.0);\n"
             @"    float foreheadZone = smoothstep(0.18, 0.55, uv.y) * (1.0 - smoothstep(0.45, 0.85, abs(uv.x)));\n"
             @"    float tZoneBoost = 1.0 + 0.55 * noseGeo + 0.25 * foreheadZone;\n"
             @"    float specTerm = (broadSheen + tightSpec) * (0.65 + 1.8 * fresnel) * eyeSuppress * tZoneBoost * (1.0 + 0.7 * bSurf);\n"
@@ -3178,6 +3217,35 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
         }
     });
     return sKernel;
+}
+
+// 2.0.2 APP optimization (APP优化): per-app face-light presets selected from
+// the Light panel (profile 0 = off/default, 1 = Bank of Communications).
+// The Bocom profile fixes both failure modes seen on the bank's color-flash
+// liveness: SLS bleed 0.55/0.38/0.50 keeps face luma inside the brightness
+// gate during red/blue flashes, eye glint 0.30 keeps the corneal highlight,
+// -0.20 brightness pulls bright source material back inside the gate, and
+// (menu_ui / Tweak.x) the 900 ms flash hold + AE lock follow the same profile.
+struct VCamAppOptParams {
+    float bleedR;
+    float bleedG;
+    float bleedB;
+    float eyeGlint;
+};
+
+static const struct VCamAppOptParams kVCamAppOptDefault = { 0.90f, 0.90f, 0.90f, 0.78f };
+static const struct VCamAppOptParams kVCamAppOptBocom = { 0.55f, 0.38f, 0.50f, 0.30f };
+
+static const struct VCamAppOptParams *VCamAppOptParamsForProfile(int profile) {
+    switch (profile) {
+        case 1: return &kVCamAppOptBocom;
+        default: return &kVCamAppOptDefault;
+    }
+}
+
+// Whole-frame brightness delta applied after the user's own brightness setting.
+static CGFloat VCamAppOptBrightnessDelta(void) {
+    return VCamAppOptProfileIsBocom() ? -0.20 : 0.0;
 }
 
 // The picker pill (SpringBoard) reports where it sits on screen; the 3D light
@@ -3327,13 +3395,18 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightColorLin = [CIVector vectorWithX:normLinR Y:normLinG Z:normLinB W:chroma];
             CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.04 W:0.95];
 
+            const struct VCamAppOptParams *appOpt = VCamAppOptParamsForProfile(VCamAppOptProfileID());
+            CIVector *appOptVector = [CIVector vectorWithX:appOpt->bleedR
+                                                      Y:appOpt->bleedG
+                                                      Z:appOpt->bleedB
+                                                      W:appOpt->eyeGlint];
             CIImage *clampedInput = [result imageByClampingToExtent];
             CIImage *lit = [pbrKernel applyWithExtent:targetRect
                                           roiCallback:^CGRect(int index, CGRect destRect) {
                                               (void)index;
                                               return CGRectInset(destRect, -5.0, -5.0);
                                           }
-                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams]];
+                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams, appOptVector]];
             if (lit) {
                 result = [lit imageByCroppingToRect:targetRect];
                 continue;

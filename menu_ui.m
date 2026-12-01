@@ -423,6 +423,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *_faceLightButton;
     UIButton *_flashReleaseButton;
     UIButton *_pickerButton;
+    UIButton *_appOptButton;
+    UIStackView *_appOptAppsRow;
+    UIButton *_appBocomChip;
     CADisplayLink *_colorSampleDisplayLink;
     UIPanGestureRecognizer *_mainPanelPan;
     BOOL _panelIsLandscape;
@@ -1065,10 +1068,25 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIColor *glassOffColor = [UIColor colorWithWhite:1.0 alpha:0.12];
     _faceLightButton = VCamMakeCompactButton(@"人脸补光", glassOffColor, self, @selector(toggleFaceLight));
     _flashReleaseButton = VCamMakeCompactButton(@"闪光退色", glassOffColor, self, @selector(toggleFlashRelease));
+    _appOptButton = VCamMakeCompactButton(@"APP优化", glassOffColor, self, @selector(toggleAppOpt));
     _pickerButton = nil;
     [switchRow addArrangedSubview:_faceLightButton];
     [switchRow addArrangedSubview:_flashReleaseButton];
+    [switchRow addArrangedSubview:_appOptButton];
     [stack addArrangedSubview:switchRow];
+
+    // 2.0.2 APP optimization: per-app fill-light presets. The app chip row is
+    // only visible while APP优化 is ON; selecting 交通 applies the whole Bocom
+    // preset (SLS bleed, eye glint, brightness, 900 ms flash hold, AE lock,
+    // micro sway) and switching APP优化 OFF restores the 0.1.113 defaults.
+    _appOptAppsRow = [self horizontalRow];
+    _appOptAppsRow.spacing = 6;
+    _appOptAppsRow.hidden = YES;
+    _appBocomChip = VCamMakeCompactButton(@"交通", glassOffColor, self, @selector(selectBocomProfile));
+    _appBocomChip.layer.borderWidth = 1.0;
+    _appBocomChip.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    [_appOptAppsRow addArrangedSubview:_appBocomChip];
+    [stack addArrangedSubview:_appOptAppsRow];
 
     // 2x3 Paired Card Grid: each card shows [Label + Live Value] on left and [-][+] on right
     UIColor *amberColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.42 alpha:1.0];
@@ -1659,6 +1677,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self refreshLightReadout];
     [self updateVideoButton];
     [self updateFaceLightButtons];
+    [self refreshAppOptButtons];
     [self updatePanelForDeviceOrientation:UIDevice.currentDevice.orientation];
     [self releaseKeyWindowForPassThroughIfNeeded];
 }
@@ -2206,8 +2225,12 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
                     sFlashDesat = 0.0f;
                     sFlashReleaseGain = 1.0f;
                 }
-            } else if ((nowT - sLastScreenChangeAt) * 1000.0 >= 300.0) {
+            } else if ((nowT - sLastScreenChangeAt) * 1000.0 >= (VCamAppOptProfileIsBocom() ? 900.0 : 300.0)) {
                 // Single saturated color held >= 300 ms -> start smooth early release.
+                // 2.0.2 APP optimization (Bocom): the bank holds each flash color
+                // 0.5–0.75 s, so a 300 ms hold releases the gain mid-flash and
+                // kinks the face brightness curve; 900 ms covers the longest color
+                // while white pages (10 s+) still converge to the 0.20 neutral gain.
                 sFlashNeutralReleased = YES;
                 sFlashEarlyRelease = YES;
                 sFlashDesat = 0.0f;
@@ -2329,6 +2352,36 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
     [self updateFaceLightButtons];
 }
 
+- (void)toggleAppOpt {
+    // 2.0.2 APP optimization: the only preset today is Bank of Communications
+    // (交通). ON selects it, OFF restores the default face-light pipeline.
+    BOOL next = !VCamAppOptProfileIsBocom();
+    VCamSetSetting(VCamAppOptProfileKey, @(next ? 1 : 0));
+    [self refreshAppOptButtons];
+    [self updatePanelForDeviceOrientation:UIDevice.currentDevice.orientation];
+}
+
+- (void)selectBocomProfile {
+    VCamSetSetting(VCamAppOptProfileKey, @1);
+    [self refreshAppOptButtons];
+}
+
+- (void)refreshAppOptButtons {
+    BOOL on = VCamAppOptProfileIsBocom();
+    UIColor *glassOff = [UIColor colorWithWhite:1.0 alpha:0.12];
+    UIColor *onLightGreen = [UIColor colorWithRed:0.26 green:0.78 blue:0.48 alpha:0.88];
+    if (_appOptButton) {
+        _appOptButton.backgroundColor = on ? onLightGreen : glassOff;
+    }
+    if (_appOptAppsRow) {
+        _appOptAppsRow.hidden = !on;
+    }
+    if (_appBocomChip) {
+        _appBocomChip.layer.borderWidth = on ? 1.8 : 1.0;
+        _appBocomChip.layer.borderColor = (on ? onLightGreen : [UIColor colorWithWhite:1.0 alpha:0.16]).CGColor;
+    }
+}
+
 - (void)updateFaceLightButtons {
     BOOL enabled = [VCamCopySetting(VCamFaceLightEnabledKey) boolValue];
     id flashVal = VCamCopySetting(VCamFlashReleaseEnabledKey);
@@ -2425,6 +2478,10 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
     VCamSetSetting(VCamContrastKey, @1.0);
     VCamSetSetting(VCamSaturationKey, @1.0);
     VCamSetSetting(VCamWarmthKey, @0.0);
+    // 2.0.2 APP optimization: reset also clears the per-app preset.
+    VCamSetSetting(VCamAppOptProfileKey, @0);
+    [self refreshAppOptButtons];
+    [self updatePanelForDeviceOrientation:UIDevice.currentDevice.orientation];
     CGSize screen = UIScreen.mainScreen.bounds.size;
     CGFloat nx = (screen.width > 1.0) ? (_colorPickerView.center.x / screen.width) : 0.5;
     CGFloat ny = (screen.height > 1.0) ? (_colorPickerView.center.y / screen.height) : 0.35;
@@ -2564,7 +2621,8 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
         _panel.transform = landscape ? CGAffineTransformMakeRotation(landscapeAngle) : CGAffineTransformIdentity;
     } else if (_submenuMode == VCamSubmenuModeLight) {
         _panelWidthConstraint.constant = MIN(shortEdge - 24.0, 304.0);
-        _panelHeightConstraint.constant = 216.0;
+        // 2.0.2 APP optimization: the app preset chip row adds one row when ON.
+        _panelHeightConstraint.constant = VCamAppOptProfileIsBocom() ? 258.0 : 216.0;
         _panel.transform = landscape ? CGAffineTransformMakeRotation(landscapeAngle) : CGAffineTransformIdentity;
     } else if (_submenuMode == VCamSubmenuModePhotoSlots || _submenuMode == VCamSubmenuModeVideoSlots) {
         _panelWidthConstraint.constant = MIN(shortEdge - 24.0, 312.0);
