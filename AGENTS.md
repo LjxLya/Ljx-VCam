@@ -13,7 +13,7 @@
 ## 代码模块总览
 - **相机服务侧（`mediaserverd` / `cameracaptured`）**：
   - `Tweak.x`：`BWNodeOutput` 回调 Hook、输出节点名与调用方 App ID 关联缓存、异步对焦锁定（`sFocusLockQueue`）。
-  - `image_utils.h/.m`：5 路几何缓冲环、`VCamIsCopyablePixelFormat` 硬件压缩过滤、14 ms 有界变色微等待、Core Image 渲染合成、Vision ~10 Hz 人脸追踪、6 色实拍标定屏幕补光着色器、默认关闭的可选自动场景画质增强及跨进程清零遥测。
+  - `image_utils.h/.m`：5 路几何缓冲环、`VCamIsCopyablePixelFormat` 硬件压缩过滤、14 ms 有界变色微等待、Core Image 渲染合成、Vision ~10 Hz 人脸追踪、6 色实拍标定屏幕补光着色器、手动 5 项调色及跨进程清零遥测。
 - **SpringBoard 菜单与解码发布侧**：
   - `Menu.x`：SpringBoard 启动挂载悬浮窗与帧发布器。
   - `menu_ui.m`、`vcam_menu.h`：悬浮启动药丸、主菜单、二级面板（`画面调整`、`补光参数`、`照片/视频 6 槽储存库`）、`CADisplayLink` 实时取色环与退色状态机、6 槽视频位置比例记忆以及独立磨砂玻璃悬浮日志窗。

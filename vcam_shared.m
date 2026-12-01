@@ -24,10 +24,8 @@ NSString * const VCamBrightnessKey = @"Brightness";
 NSString * const VCamContrastKey = @"Contrast";
 NSString * const VCamSaturationKey = @"Saturation";
 NSString * const VCamWarmthKey = @"Warmth";
-// Distinct opt-in key so legacy AutoSceneEnhance=YES in settings.plist never auto-enables on upgrade.
-NSString * const VCamAutoSceneEnhanceKey = @"AutoSceneEnhanceOptIn";
 NSString * const VCamFlashReleaseEnabledKey = @"FlashReleaseEnabled";
-NSString * const VCamRuntimeVersion = @"2.0.0";
+NSString * const VCamRuntimeVersion = @"2.0.1";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -421,7 +419,7 @@ static NSString *VCamSerializeSettingValue(NSString *key, id value) {
     if (!value) return @"";
     if ([value isKindOfClass:NSString.class]) return value;
     if ([key isEqualToString:VCamEnabledKey] || [key isEqualToString:VCamVideoPausedKey] ||
-        [key isEqualToString:VCamFaceLightEnabledKey] || [key isEqualToString:VCamAutoSceneEnhanceKey] ||
+        [key isEqualToString:VCamFaceLightEnabledKey] ||
         [key isEqualToString:VCamFlashReleaseEnabledKey]) {
         return [value respondsToSelector:@selector(boolValue)] && [value boolValue] ? @"1" : @"0";
     }
@@ -432,7 +430,7 @@ static NSString *VCamSerializeSettingValue(NSString *key, id value) {
 static id VCamDeserializeSettingValue(NSString *key, NSString *value) {
     if (value.length == 0) return nil;
     if ([key isEqualToString:VCamEnabledKey] || [key isEqualToString:VCamVideoPausedKey] ||
-        [key isEqualToString:VCamFaceLightEnabledKey] || [key isEqualToString:VCamAutoSceneEnhanceKey] ||
+        [key isEqualToString:VCamFaceLightEnabledKey] ||
         [key isEqualToString:VCamFlashReleaseEnabledKey]) return @([value boolValue]);
     if ([key isEqualToString:VCamOffsetXKey] || [key isEqualToString:VCamOffsetYKey] || [key isEqualToString:VCamZoomKey] ||
         [key isEqualToString:VCamFaceLightIntensityKey] || [key isEqualToString:VCamFaceLightPickerXKey] ||

@@ -222,19 +222,6 @@ static CGFloat sBrightness = 0.0;
 static CGFloat sContrast = 1.0;
 static CGFloat sSaturation = 1.0;
 static CGFloat sWarmth = 0.0;
-static BOOL sAutoSceneEnhanceEnabled = NO;   // 0.1.111: opt-in only, strictly OFF by default
-static BOOL sHasSceneAnalysis = NO;
-static CGFloat sAutoExposureEV = 0.0;
-static CGFloat sAutoShadowLift = 0.0;
-static CGFloat sAutoHighlightAmount = 1.0;
-static CGFloat sAutoTempDelta = 0.0;
-static CGFloat sAutoTintDelta = 0.0;
-static CGFloat sAutoSharpness = 0.0;
-static NSString *sAutoSceneLabel = @"已关闭";
-static uint64_t sSceneAnalyzedGeneration = 0;
-static CFTimeInterval sLastSceneAnalyzeAt = 0.0;
-static CFTimeInterval sLastSceneTelemetryAt = 0.0;
-static NSString *sLastSceneMediaPath = nil;
 static uint64_t sFaceScannedGeneration = 0;
 static NSUInteger sFaceScanMisses = 0;
 static CFTimeInterval sLastFaceScanCostMs = 0.0;
@@ -2709,188 +2696,6 @@ static BOOL VCamFaceTracksActiveLocked(void) {
     return NO;
 }
 
-typedef struct {
-    CGFloat exposureEV;
-    CGFloat shadowLift;
-    CGFloat highlightAmount;
-    CGFloat tempDelta;
-    CGFloat tintDelta;
-    CGFloat sharpness;
-    NSString * __unsafe_unretained label;
-} VCamSceneAnalysisResult;
-
-// Fast 64x64 CPU metering on the loaded photo/video frame (runs off-thread on
-// sFaceScanQueue, ~0.15 ms) ONLY when the user explicitly opts in to Auto Scene Enhance.
-static BOOL VCamAnalyzeSceneFromCGImage(CGImageRef source,
-                                        BOOL hasFaceBox,
-                                        CGRect faceBoxVision,
-                                        VCamSceneAnalysisResult *outResult) {
-    if (!source || !outResult) return NO;
-    const int W = 64;
-    const int H = 64;
-    uint8_t pixels[W * H * 4];
-    memset(pixels, 0, sizeof(pixels));
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(pixels,
-                                             W,
-                                             H,
-                                             8,
-                                             W * 4,
-                                             cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return NO;
-
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), source);
-    CGContextRelease(ctx);
-
-    float lumaGrid[W * H];
-    int hist[32] = {0};
-    double faceLumaSum = 0.0;
-    int faceCount = 0;
-    int faceClipped = 0;
-    double wbR = 0.0, wbG = 0.0, wbB = 0.0;
-    int wbCount = 0;
-
-    CGRect portraitBox = hasFaceBox
-        ? CGRectInset(faceBoxVision, -faceBoxVision.size.width * 0.10, -faceBoxVision.size.height * 0.10)
-        : CGRectMake(0.22, 0.28, 0.56, 0.56);
-
-    for (int row = 0; row < H; row++) {
-        CGFloat yUp = 1.0 - (((CGFloat)row + 0.5) / (CGFloat)H);
-        for (int col = 0; col < W; col++) {
-            int idx = (row * W + col) * 4;
-            double r = pixels[idx + 0] / 255.0;
-            double g = pixels[idx + 1] / 255.0;
-            double b = pixels[idx + 2] / 255.0;
-            double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            lumaGrid[row * W + col] = (float)y;
-
-            int bin = (int)floor(y * 31.999);
-            if (bin < 0) bin = 0;
-            if (bin > 31) bin = 31;
-            hist[bin]++;
-
-            CGFloat xNorm = ((CGFloat)col + 0.5) / (CGFloat)W;
-            if (CGRectContainsPoint(portraitBox, CGPointMake(xNorm, yUp))) {
-                faceLumaSum += y;
-                faceCount++;
-                if (y > 0.90) faceClipped++;
-            }
-
-            double maxC = fmax(r, fmax(g, b));
-            double minC = fmin(r, fmin(g, b));
-            if (y >= 0.14 && y <= 0.86 && (maxC - minC) < 0.45) {
-                wbR += r;
-                wbG += g;
-                wbB += b;
-                wbCount++;
-            }
-        }
-    }
-
-    int total = W * H;
-    int acc = 0;
-    double p15 = 0.15, p50 = 0.50, p85 = 0.85;
-    BOOL got15 = NO, got50 = NO, got85 = NO;
-    for (int b = 0; b < 32; b++) {
-        acc += hist[b];
-        double frac = (double)acc / (double)total;
-        double val = ((double)b + 0.5) / 32.0;
-        if (!got15 && frac >= 0.15) { p15 = val; got15 = YES; }
-        if (!got50 && frac >= 0.50) { p50 = val; got50 = YES; }
-        if (!got85 && frac >= 0.85) { p85 = val; got85 = YES; }
-    }
-
-    double faceLuma = (faceCount > 0) ? (faceLumaSum / (double)faceCount) : p50;
-    double faceClipFrac = (faceCount > 0) ? ((double)faceClipped / (double)faceCount) : 0.0;
-
-    double edgeSum = 0.0;
-    int edgeCount = 0;
-    for (int row = 1; row < H - 1; row++) {
-        CGFloat yUp = 1.0 - (((CGFloat)row + 0.5) / (CGFloat)H);
-        for (int col = 1; col < W - 1; col++) {
-            CGFloat xNorm = ((CGFloat)col + 0.5) / (CGFloat)W;
-            if (!CGRectContainsPoint(portraitBox, CGPointMake(xNorm, yUp))) continue;
-            float gx = fabsf(lumaGrid[row * W + (col + 1)] - lumaGrid[row * W + (col - 1)]);
-            float gy = fabsf(lumaGrid[(row + 1) * W + col] - lumaGrid[(row - 1) * W + col]);
-            edgeSum += (double)(gx + gy) * 0.5;
-            edgeCount++;
-        }
-    }
-    double avgEdge = (edgeCount > 0) ? (edgeSum / (double)edgeCount) : 0.08;
-
-    CGFloat autoEV = 0.0;
-    CGFloat shadowLift = 0.0;
-    CGFloat highlightAmt = 1.0;
-    NSString *label = @"标准";
-
-    if ((p85 - faceLuma) > 0.34 && faceLuma < 0.44) {
-        label = @"逆光";
-        shadowLift = MAX(0.08, MIN(0.42, (0.46 - faceLuma) * 1.15));
-        highlightAmt = MAX(0.68, MIN(1.0, 1.0 - MAX(0.0, p85 - 0.75) * 0.85));
-        autoEV = MAX(0.0, MIN(0.28, (0.45 - faceLuma) * 0.65));
-    } else if (faceLuma < 0.42 && p85 < 0.72) {
-        label = @"暗光";
-        autoEV = MAX(0.0, MIN(0.65, (0.48 - faceLuma) * 1.45));
-        shadowLift = MAX(0.0, MIN(0.28, (0.40 - faceLuma) * 0.80));
-        highlightAmt = 0.94;
-    } else if (faceLuma > 0.72 || faceClipFrac > 0.22) {
-        label = @"过曝";
-        autoEV = MAX(-0.45, MIN(0.0, (0.62 - faceLuma) * 0.95));
-        highlightAmt = MAX(0.62, MIN(0.95, 1.0 - MAX(0.0, faceLuma - 0.66) * 1.20));
-        shadowLift = 0.0;
-    } else {
-        label = @"标准";
-        autoEV = MAX(-0.15, MIN(0.20, (0.50 - faceLuma) * 0.55));
-        shadowLift = (p15 < 0.14) ? 0.10 : 0.0;
-        highlightAmt = (p85 > 0.88) ? 0.90 : 1.0;
-    }
-
-    CGFloat tempDelta = 0.0;
-    CGFloat tintDelta = 0.0;
-    if (wbCount >= 64) {
-        double avgR = wbR / (double)wbCount;
-        double avgG = wbG / (double)wbCount;
-        double avgB = wbB / (double)wbCount;
-        double denom = fmax(avgG, 0.05);
-        double rbRatio = (avgR - avgB) / denom;
-        double gExcess = (avgG - 0.5 * (avgR + avgB)) / denom;
-
-        if (rbRatio > 0.06) {
-            tempDelta = MAX(0.0, MIN(900.0, (rbRatio - 0.06) * 2600.0));
-        } else if (rbRatio < -0.04) {
-            tempDelta = MAX(-900.0, MIN(0.0, (rbRatio + 0.04) * 2600.0));
-        }
-        if (fabs(gExcess) > 0.04) {
-            double excess = (gExcess > 0.0) ? (gExcess - 0.04) : (gExcess + 0.04);
-            tintDelta = MAX(-18.0, MIN(18.0, -excess * 110.0));
-        }
-    }
-
-    CGFloat sharpness = 0.18;
-    if (avgEdge < 0.09) {
-        CGFloat softness = MAX(0.0, MIN(1.0, (0.09 - avgEdge) / 0.06));
-        sharpness = 0.24 + softness * 0.18;
-    } else {
-        sharpness = 0.16;
-    }
-    if (faceLuma < 0.26) {
-        sharpness *= 0.55;
-    }
-
-    outResult->exposureEV = autoEV;
-    outResult->shadowLift = shadowLift;
-    outResult->highlightAmount = highlightAmt;
-    outResult->tempDelta = tempDelta;
-    outResult->tintDelta = tintDelta;
-    outResult->sharpness = sharpness;
-    outResult->label = label;
-    return YES;
-}
-
 static void VCamScanFaces(void) {
     @autoreleasepool {
         CFTimeInterval startedAt = CACurrentMediaTime();
@@ -2898,14 +2703,9 @@ static void VCamScanFaces(void) {
         CGAffineTransform videoTransform = CGAffineTransformIdentity;
         uint64_t generation = 0;
         BOOL needFaceScan = NO;
-        BOOL needSceneScan = NO;
-        BOOL sceneMediaChanged = NO;
-        BOOL hasCachedFaceBox = NO;
-        CGRect cachedFaceBox = CGRectZero;
 
         @synchronized (sLock) {
             BOOL prevEnabled = sFaceLightEnabled;
-            BOOL prevAutoScene = sAutoSceneEnhanceEnabled;
             CGFloat prevIntensity = sFaceLightIntensity;
             uint32_t prevColor = sFaceLightColorRGB;
             CGPoint prevPicker = sFaceLightPickerPoint;
@@ -2935,9 +2735,6 @@ static void VCamScanFaces(void) {
                 }
             }
 
-            id autoSceneVal = VCamCopySetting(VCamAutoSceneEnhanceKey);
-            sAutoSceneEnhanceEnabled = [autoSceneVal respondsToSelector:@selector(boolValue)] ? [autoSceneVal boolValue] : NO;
-
             sExposureEV = MAX(-2.0, MIN(2.0, VCamNumber(VCamCopySetting(VCamExposureEVKey), sExposureEV)));
             sBrightness = MAX(-0.5, MIN(0.5, VCamNumber(VCamCopySetting(VCamBrightnessKey), sBrightness)));
             sContrast = MAX(0.5, MIN(2.0, VCamNumber(VCamCopySetting(VCamContrastKey), sContrast)));
@@ -2945,7 +2742,6 @@ static void VCamScanFaces(void) {
             sWarmth = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamWarmthKey), sWarmth)));
 
             BOOL settingsChanged = (prevEnabled != sFaceLightEnabled) ||
-                                   (prevAutoScene != sAutoSceneEnhanceEnabled) ||
                                    (fabs(prevIntensity - sFaceLightIntensity) > 0.005) ||
                                    (prevColor != sFaceLightColorRGB) ||
                                    (hypot(prevPicker.x - sFaceLightPickerPoint.x, prevPicker.y - sFaceLightPickerPoint.y) > 0.01) ||
@@ -2956,23 +2752,6 @@ static void VCamScanFaces(void) {
                                    (fabs(prevWarmth - sWarmth) > 0.005);
             if (prevEnabled != sFaceLightEnabled && !sFaceLightEnabled) {
                 VCamSetRuntimeStatus(@"faceLight", @NO);
-            }
-            if (prevAutoScene != sAutoSceneEnhanceEnabled && !sAutoSceneEnhanceEnabled) {
-                sHasSceneAnalysis = NO;
-                sAutoExposureEV = 0.0;
-                sAutoShadowLift = 0.0;
-                sAutoHighlightAmount = 1.0;
-                sAutoTempDelta = 0.0;
-                sAutoTintDelta = 0.0;
-                sAutoSharpness = 0.0;
-                sAutoSceneLabel = @"已关闭";
-                VCamSetRuntimeStatus(@"sceneAuto", @"已关闭");
-            }
-            NSString *curMedia = sLoadedPath ?: @"";
-            if (!sLastSceneMediaPath || ![sLastSceneMediaPath isEqualToString:curMedia]) {
-                sLastSceneMediaPath = [curMedia copy];
-                sceneMediaChanged = YES;
-                sHasSceneAnalysis = NO;
             }
 
             generation = sMediaContentGeneration;
@@ -2995,10 +2774,7 @@ static void VCamScanFaces(void) {
                 needFaceScan = sFaceLightEnabled &&
                     (generation != sFaceScannedGeneration ||
                      (sCurrentMode != VCamModeImage && !VCamFaceTracksActiveLocked()));
-                needSceneScan = sAutoSceneEnhanceEnabled &&
-                    (!sHasSceneAnalysis || sceneMediaChanged ||
-                     (generation != sSceneAnalyzedGeneration && (now - sLastSceneAnalyzeAt >= 0.35)));
-                if (needFaceScan || needSceneScan) {
+                if (needFaceScan) {
                     if (sCurrentMode == VCamModeVideo) {
                         if (sCurrentVideoCGImage) {
                             source = CGImageRetain(sCurrentVideoCGImage);
@@ -3007,72 +2783,12 @@ static void VCamScanFaces(void) {
                     } else if (sCurrentMode == VCamModeImage) {
                         if (sReplacementImage.CGImage) source = CGImageRetain(sReplacementImage.CGImage);
                     }
-                    if (sFaceTracks[0].used &&
-                        (sCurrentMode == VCamModeImage || now - sFaceTracks[0].lastSeenAt <= VCAM_FACE_EXPIRE_AFTER) &&
-                        CGAffineTransformIsIdentity(videoTransform)) {
-                        hasCachedFaceBox = YES;
-                        cachedFaceBox = CGRectMake(sFaceTracks[0].cx - sFaceTracks[0].w * 0.5,
-                                                   sFaceTracks[0].cy - sFaceTracks[0].h * 0.5,
-                                                   sFaceTracks[0].w,
-                                                   sFaceTracks[0].h);
-                    }
                 }
             }
         }
 
-        if (!source) return;
-
-        if (needSceneScan) {
-            VCamSceneAnalysisResult res;
-            if (VCamAnalyzeSceneFromCGImage(source, hasCachedFaceBox, cachedFaceBox, &res)) {
-                @synchronized (sLock) {
-                    CFTimeInterval now = CACurrentMediaTime();
-                    BOOL wasAnalyzed = sHasSceneAnalysis;
-                    CGFloat alpha = (!wasAnalyzed || sceneMediaChanged) ? 1.0 : 0.22;
-                    CGFloat prevEV = sAutoExposureEV;
-                    CGFloat prevSh = sAutoShadowLift;
-                    CGFloat prevHi = sAutoHighlightAmount;
-                    CGFloat prevTmp = sAutoTempDelta;
-                    CGFloat prevSp = sAutoSharpness;
-
-                    sAutoExposureEV += (res.exposureEV - sAutoExposureEV) * alpha;
-                    sAutoShadowLift += (res.shadowLift - sAutoShadowLift) * alpha;
-                    sAutoHighlightAmount += (res.highlightAmount - sAutoHighlightAmount) * alpha;
-                    sAutoTempDelta += (res.tempDelta - sAutoTempDelta) * alpha;
-                    sAutoTintDelta += (res.tintDelta - sAutoTintDelta) * alpha;
-                    sAutoSharpness += (res.sharpness - sAutoSharpness) * alpha;
-                    sAutoSceneLabel = res.label ?: @"标准";
-                    sHasSceneAnalysis = YES;
-                    sSceneAnalyzedGeneration = generation;
-                    sLastSceneAnalyzeAt = now;
-
-                    BOOL moved = (!wasAnalyzed) ||
-                                 fabs(sAutoExposureEV - prevEV) > 0.015 ||
-                                 fabs(sAutoShadowLift - prevSh) > 0.015 ||
-                                 fabs(sAutoHighlightAmount - prevHi) > 0.015 ||
-                                 fabs(sAutoTempDelta - prevTmp) > 40.0 ||
-                                 fabs(sAutoSharpness - prevSp) > 0.02 ||
-                                 sceneMediaChanged;
-                    if (moved && sEnabled && sCurrentMode != VCamModeNone) {
-                        VCamBumpSourceGenerationLocked();
-                    }
-
-                    if (now - sLastSceneTelemetryAt > 2.0 || sceneMediaChanged || !wasAnalyzed) {
-                        sLastSceneTelemetryAt = now;
-                        NSString *summary = [NSString stringWithFormat:@"%@ · %+.2fEV · 提暗%ld%% · 色温%+.0fK · 清晰+%ld%%",
-                                             sAutoSceneLabel,
-                                             (double)sAutoExposureEV,
-                                             (long)llround(sAutoShadowLift * 100.0),
-                                             (double)sAutoTempDelta,
-                                             (long)llround(sAutoSharpness * 100.0)];
-                        VCamSetRuntimeStatus(@"sceneAuto", summary);
-                    }
-                }
-            }
-        }
-
-        if (!needFaceScan) {
-            CGImageRelease(source);
+        if (!source || !needFaceScan) {
+            if (source) CGImageRelease(source);
             return;
         }
 
@@ -3278,48 +2994,22 @@ static CIImage *VCamApplyColorEnhancementsToImage(CIImage *image, CGRect targetR
     CGFloat contrast = 1.0;
     CGFloat saturation = 1.0;
     CGFloat warmth = 0.0;
-    BOOL autoEnabled = NO;
-    CGFloat autoEV = 0.0;
-    CGFloat autoShadow = 0.0;
-    CGFloat autoHighlight = 1.0;
-    CGFloat autoTempDelta = 0.0;
-    CGFloat autoTintDelta = 0.0;
-    CGFloat autoSharpness = 0.0;
     @synchronized (sLock) {
         exposure = sExposureEV;
         brightness = sBrightness;
         contrast = sContrast;
         saturation = sSaturation;
         warmth = sWarmth;
-        autoEnabled = sAutoSceneEnhanceEnabled && sHasSceneAnalysis;
-        if (autoEnabled) {
-            autoEV = sAutoExposureEV;
-            autoShadow = sAutoShadowLift;
-            autoHighlight = sAutoHighlightAmount;
-            autoTempDelta = sAutoTempDelta;
-            autoTintDelta = sAutoTintDelta;
-            autoSharpness = sAutoSharpness;
-        }
     }
 
     CIImage *result = image;
-    CGFloat totalExposure = MAX(-2.0, MIN(2.0, exposure + autoEV));
+    CGFloat totalExposure = MAX(-2.0, MIN(2.0, exposure));
     if (fabs(totalExposure) > 0.005) {
         CIFilter *expFilter = [CIFilter filterWithName:@"CIExposureAdjust"];
         if (expFilter) {
             [expFilter setValue:result forKey:kCIInputImageKey];
             [expFilter setValue:@(totalExposure) forKey:kCIInputEVKey];
             if (expFilter.outputImage) result = [expFilter.outputImage imageByCroppingToRect:targetRect];
-        }
-    }
-
-    if (autoEnabled && (autoShadow > 0.015 || autoHighlight < 0.985)) {
-        CIFilter *hsFilter = [CIFilter filterWithName:@"CIHighlightShadowAdjust"];
-        if (hsFilter) {
-            [hsFilter setValue:result forKey:kCIInputImageKey];
-            [hsFilter setValue:@(MAX(0.0, MIN(0.60, autoShadow))) forKey:@"inputShadowAmount"];
-            [hsFilter setValue:@(MAX(0.55, MIN(1.0, autoHighlight))) forKey:@"inputHighlightAmount"];
-            if (hsFilter.outputImage) result = [hsFilter.outputImage imageByCroppingToRect:targetRect];
         }
     }
 
@@ -3334,27 +3024,15 @@ static CIImage *VCamApplyColorEnhancementsToImage(CIImage *image, CGRect targetR
         }
     }
 
-    CGFloat totalTempDelta = (-warmth * 2200.0) + autoTempDelta;
-    if (fabs(totalTempDelta) > 15.0 || fabs(autoTintDelta) > 1.0) {
+    CGFloat totalTempDelta = -warmth * 2200.0;
+    if (fabs(totalTempDelta) > 15.0) {
         CIFilter *tempFilter = [CIFilter filterWithName:@"CITemperatureAndTint"];
         if (tempFilter) {
             CGFloat targetTemp = MAX(3200.0, MIN(9800.0, 6500.0 + totalTempDelta));
-            CGFloat targetTint = MAX(-25.0, MIN(25.0, autoTintDelta));
             [tempFilter setValue:result forKey:kCIInputImageKey];
             [tempFilter setValue:[CIVector vectorWithX:6500.0 Y:0.0] forKey:@"inputNeutral"];
-            [tempFilter setValue:[CIVector vectorWithX:targetTemp Y:targetTint] forKey:@"inputTargetNeutral"];
+            [tempFilter setValue:[CIVector vectorWithX:targetTemp Y:0.0] forKey:@"inputTargetNeutral"];
             if (tempFilter.outputImage) result = [tempFilter.outputImage imageByCroppingToRect:targetRect];
-        }
-    }
-
-    if (autoEnabled && autoSharpness > 0.04) {
-        CIFilter *sharpFilter = [CIFilter filterWithName:@"CIUnsharpMask"];
-        if (sharpFilter) {
-            CIImage *clamped = [result imageByClampingToExtent];
-            [sharpFilter setValue:clamped forKey:kCIInputImageKey];
-            [sharpFilter setValue:@(1.6) forKey:kCIInputRadiusKey];
-            [sharpFilter setValue:@(MAX(0.0, MIN(0.55, autoSharpness))) forKey:kCIInputIntensityKey];
-            if (sharpFilter.outputImage) result = [sharpFilter.outputImage imageByCroppingToRect:targetRect];
         }
     }
     return result;

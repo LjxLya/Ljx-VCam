@@ -28,7 +28,6 @@ FOUNDATION_EXPORT NSString * const VCamBrightnessKey;      // -0.5 .. +0.5 (defa
 FOUNDATION_EXPORT NSString * const VCamContrastKey;        //  0.5 ..  2.0 (default 1.0)
 FOUNDATION_EXPORT NSString * const VCamSaturationKey;      //  0.0 ..  2.0 (default 1.0)
 FOUNDATION_EXPORT NSString * const VCamWarmthKey;          // -1.0 .. +1.0 (default 0.0)
-FOUNDATION_EXPORT NSString * const VCamAutoSceneEnhanceKey; // BOOL (default NO, opt-in)
 FOUNDATION_EXPORT NSString * const VCamFlashReleaseEnabledKey; // BOOL (default YES, 101 flash fade/neutral release)
 FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 

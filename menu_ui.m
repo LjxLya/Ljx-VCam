@@ -421,7 +421,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIView *_colorPickerView;
     CAShapeLayer *_colorRingLayer;
     UIButton *_faceLightButton;
-    UIButton *_autoSceneButton;
     UIButton *_flashReleaseButton;
     UIButton *_pickerButton;
     CADisplayLink *_colorSampleDisplayLink;
@@ -1065,11 +1064,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     switchRow.spacing = 6;
     UIColor *glassOffColor = [UIColor colorWithWhite:1.0 alpha:0.12];
     _faceLightButton = VCamMakeCompactButton(@"人脸补光", glassOffColor, self, @selector(toggleFaceLight));
-    _autoSceneButton = VCamMakeCompactButton(@"自动画质", glassOffColor, self, @selector(toggleAutoSceneEnhance));
     _flashReleaseButton = VCamMakeCompactButton(@"闪光退色", glassOffColor, self, @selector(toggleFlashRelease));
     _pickerButton = nil;
     [switchRow addArrangedSubview:_faceLightButton];
-    [switchRow addArrangedSubview:_autoSceneButton];
     [switchRow addArrangedSubview:_flashReleaseButton];
     [stack addArrangedSubview:switchRow];
 
@@ -2322,13 +2319,6 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
     [self updateFaceLightButtons];
 }
 
-- (void)toggleAutoSceneEnhance {
-    id val = VCamCopySetting(VCamAutoSceneEnhanceKey);
-    BOOL current = [val respondsToSelector:@selector(boolValue)] ? [val boolValue] : NO;
-    VCamSetSetting(VCamAutoSceneEnhanceKey, @(!current));
-    [self updateFaceLightButtons];
-}
-
 - (void)toggleFlashRelease {
     id val = VCamCopySetting(VCamFlashReleaseEnabledKey);
     BOOL current = [val respondsToSelector:@selector(boolValue)] ? [val boolValue] : YES;
@@ -2341,8 +2331,6 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
 
 - (void)updateFaceLightButtons {
     BOOL enabled = [VCamCopySetting(VCamFaceLightEnabledKey) boolValue];
-    id autoVal = VCamCopySetting(VCamAutoSceneEnhanceKey);
-    BOOL autoSceneEnabled = [autoVal respondsToSelector:@selector(boolValue)] ? [autoVal boolValue] : NO;
     id flashVal = VCamCopySetting(VCamFlashReleaseEnabledKey);
     BOOL flashReleaseEnabled = [flashVal respondsToSelector:@selector(boolValue)] ? [flashVal boolValue] : YES;
     _cachedFaceLightEnabled = enabled;
@@ -2365,10 +2353,6 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
     if (_faceLightButton) {
         [_faceLightButton setTitle:@"人脸补光" forState:UIControlStateNormal];
         _faceLightButton.backgroundColor = enabled ? onLightGreen : offGlass;
-    }
-    if (_autoSceneButton) {
-        [_autoSceneButton setTitle:@"自动画质" forState:UIControlStateNormal];
-        _autoSceneButton.backgroundColor = autoSceneEnabled ? onLightGreen : offGlass;
     }
     if (_flashReleaseButton) {
         [_flashReleaseButton setTitle:@"闪光退色" forState:UIControlStateNormal];
@@ -3049,7 +3033,6 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
         : @"未锁定";
     NSString *geomText = [runtime[@"cameraGeometry"] isKindOfClass:NSString.class] ? runtime[@"cameraGeometry"] : @"—";
 
-    NSString *sceneAuto = [runtime[@"sceneAuto"] isKindOfClass:NSString.class] ? runtime[@"sceneAuto"] : @"已关闭";
     NSMutableArray<NSString *> *fullLines = [NSMutableArray arrayWithArray:@[
         [NSString stringWithFormat:@"服务注入：%@ (%@) · v%@", mediaLoaded ? @"正常" : @"未检测到", daemonProcess, daemonVersion.length ? daemonVersion : VCamRuntimeVersion],
         [NSString stringWithFormat:@"服务心跳：%@ · 钩子：%@", hbText, [hookState isEqualToString:@"installed"] ? @"已安装" : hookState],
@@ -3062,7 +3045,6 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
         [NSString stringWithFormat:@"拷贝耗时：%.1fms (峰%.1fms) · 共%lld帧", blitMs, blitPeakMs, prepared],
         [NSString stringWithFormat:@"变色微等：均%.1fms · 命中%lld次", waitAvgMs, waitHits],
         [NSString stringWithFormat:@"补光状态：%@", lightFull],
-        [NSString stringWithFormat:@"场景画质：%@", sceneAuto],
         [NSString stringWithFormat:@"对焦锁定：%@", focusText],
         [NSString stringWithFormat:@"缓冲统计：%@ · 切换%lld · 跳过%lld · 拒绝%lld · 拷败%lld", geomText, switches, skipped, refused, blitFailures]
     ]];
