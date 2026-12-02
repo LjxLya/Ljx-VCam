@@ -226,7 +226,7 @@ static CGFloat sWarmth = 0.0;
 // brightness gate would see a static exposure. Meter the face ROI and steer its
 // luma to a fixed in-band target. Owned by sLock like the rest of the light state.
 static BOOL sSimAEEnabled = YES;
-static CGFloat sSimAETarget = 130.0;
+static CGFloat sSimAETarget = 124.0;
 static CGFloat sSimAEGain = 1.0;
 static CGFloat sSimAELuma = -1.0;
 static NSUInteger sSimAEFails = 0;
@@ -3083,12 +3083,16 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float neckX = uv.x / 0.46;\n"
             @"    float neckY = (uv.y + 1.02) / 0.46;\n"
             @"    float neckD2 = neckX * neckX + neckY * neckY;\n"
-            @"    if (superD >= 1.08 && neckD2 >= 1.05) {\n"
+            @"    if (superD >= 1.30 && neckD2 >= 1.22) {\n"
             @"        return baseSample;\n"
             @"    }\n"
             @"    float rFace = pow(max(superD, 0.0001), 0.495);\n"
             @"    float sideSoft = 1.0 - 0.25 * smoothstep(0.25, 0.96, abs(fn));\n"
             @"    float faceEnvelope = (1.0 - smoothstep(0.30, 1.0, rFace)) * sideSoft;\n"
+            @"    // Light spilling past the oval. A real screen bleeds a little onto the ears,\n"
+            @"    // jaw line and collar; cutting dead at rFace = 1 is exactly what reads as a\n"
+            @"    // hard cut-out edge with a halo.\n"
+            @"    faceEnvelope += 0.11 * (1.0 - smoothstep(1.02, 1.62, rFace));\n"
             @"    float neckEnv = (1.0 - smoothstep(0.15, 1.0, sqrt(max(neckD2, 0.0001))))\n"
             @"                  * smoothstep(0.36, 0.64, -uv.y) * 0.50;\n"
             @"    float totalEnvelope = max(faceEnvelope, neckEnv);\n"
@@ -3135,7 +3139,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"                                -lWorld.x * facePose.y + lWorld.y * facePose.x,\n"
             @"                                 lWorld.z));\n"
             @"    float nDotL = dot(nLocal, lLocal);\n"
-            @"    float wrap = 0.58;\n"
+            @"    float wrap = 0.34;\n"
             @"    float diffIrr = pow(max(clamp((nDotL + wrap) / (1.0 + wrap), 0.0, 1.0), 0.0001), 1.15);\n"
             @"    float sssWrap = clamp((nDotL + 0.75) / 1.75, 0.0, 1.0);\n"
             @"    float irradiance = mix(diffIrr, sssWrap, 0.22) * totalEnvelope;\n"
@@ -3180,6 +3184,14 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"        sssSum *= 0.2;\n"
             @"    }\n"
             @"    vec3 sssLit = mix(baseLin, sssSum, clamp(pheno.y * step(0.35, pheno.x), 0.0, 1.0));\n"
+            @"    // Scatter must redistribute light, not eat it: a plain average blurs the\n"
+            @"    // nose-bridge and orbital highlights into their darker neighbours, which\n"
+            @"    // measured out as a nose BRIGHTER nowhere and eye sockets with no shadow.\n"
+            @"    // Re-normalise the scattered copy back to the original luminance so only\n"
+            @"    // the spatial spread changes.\n"
+            @"    float sssLumaBase = max(dot(baseLin, lumaW), 0.0001);\n"
+            @"    float sssLumaScat = max(dot(sssLit, lumaW), 0.0001);\n"
+            @"    sssLit *= clamp(sssLumaBase / sssLumaScat, 0.72, 1.55);\n"
             @"    vec3 sssLuma = vec3(dot(sssLit, lumaW));\n"
             @"    vec3 ambientLit = mix(sssLit, sssLuma * lN, dom);\n"
             @"    vec3 diffuseAlbedo = mix(vec3(yLin), sssLit, 0.52);\n"
@@ -3531,7 +3543,7 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
 
             CGFloat gradStepPx = MAX(1.5, MIN(4.0, spot->eqDiameter * 0.012));
             // Dermal scatter radius: red spreads widest, blue barely at all.
-            CGFloat sssRadiusPx = spot->eqDiameter * 0.075 * sssAmount;
+            CGFloat sssRadiusPx = spot->eqDiameter * 0.045 * sssAmount;
             CIVector *faceGeom = [CIVector vectorWithX:spot->center.x Y:spot->center.y Z:spot->rx W:spot->ry];
             CIVector *facePose = [CIVector vectorWithX:cos(spot->totalRoll)
                                                      Y:sin(spot->totalRoll)
@@ -3544,7 +3556,7 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightColorLin = [CIVector vectorWithX:lightR Y:lightG Z:lightB W:chroma];
             // z = dielectric sheen gain (lower than the 0.04 pre-2.0.2 so a white
             // page stops breaking 200), w = dye strength ceiling inside the kernel.
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.026 W:1.00];
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.036 W:1.00];
             CIVector *pheno = [CIVector vectorWithX:sssRadiusPx
                                                  Y:sssAmount
                                                  Z:hemoAmount
