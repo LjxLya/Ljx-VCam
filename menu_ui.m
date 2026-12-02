@@ -2182,10 +2182,10 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
                 sFlashEarlyRelease = NO;
                 sFlashDesat = 1.0f;
             }
-            if (sFlashReleaseGain > 0.20f) {
-                sFlashReleaseGain = fmaxf(0.20f, sFlashReleaseGain - 8.0f * dt);
+            if (sFlashReleaseGain > 0.45f) {
+                sFlashReleaseGain = fmaxf(0.45f, sFlashReleaseGain - 4.0f * dt);
             } else {
-                sFlashReleaseGain = fminf(0.20f, sFlashReleaseGain + 4.0f * dt);
+                sFlashReleaseGain = fminf(0.45f, sFlashReleaseGain + 2.0f * dt);
             }
         } else {
             if (sFlashNeutralReleased) {
@@ -2332,7 +2332,11 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
 - (void)updateFaceLightButtons {
     BOOL enabled = [VCamCopySetting(VCamFaceLightEnabledKey) boolValue];
     id flashVal = VCamCopySetting(VCamFlashReleaseEnabledKey);
-    BOOL flashReleaseEnabled = [flashVal respondsToSelector:@selector(boolValue)] ? [flashVal boolValue] : YES;
+    // 2.0.2: off by default. Banks hold each colour 400-800 ms, and the release
+    // state machine starts desaturating after 300 ms and drags the gain to 0.20,
+    // which halves the second half of every colour phase — exactly the window the
+    // chroma check samples.
+    BOOL flashReleaseEnabled = [flashVal respondsToSelector:@selector(boolValue)] ? [flashVal boolValue] : NO;
     _cachedFaceLightEnabled = enabled;
     _cachedFlashReleaseEnabled = flashReleaseEnabled;
     _cachedFaceLightIntensity = VCamFaceLightIntensityValue();

@@ -29,6 +29,12 @@ FOUNDATION_EXPORT NSString * const VCamContrastKey;        //  0.5 ..  2.0 (defa
 FOUNDATION_EXPORT NSString * const VCamSaturationKey;      //  0.0 ..  2.0 (default 1.0)
 FOUNDATION_EXPORT NSString * const VCamWarmthKey;          // -1.0 .. +1.0 (default 0.0)
 FOUNDATION_EXPORT NSString * const VCamFlashReleaseEnabledKey; // BOOL (default YES, 101 flash fade/neutral release)
+// Simulated AE for injected frames (2.0.2): injected frames never pass through
+// the ISP metering loop, so face-ROI luminance is steered to a fixed target to
+// keep the bank-side brightness gate (safe band 110-160) satisfied in every
+// colour phase instead of collapsing on blue and blowing out on white.
+FOUNDATION_EXPORT NSString * const VCamSimAEEnabledKey;  // BOOL (default YES)
+FOUNDATION_EXPORT NSString * const VCamSimAETargetKey;   // double 100..170 (default 130)
 FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);

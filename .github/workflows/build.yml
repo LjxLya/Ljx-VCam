@@ -31,6 +31,8 @@ jobs:
           /tmp/geometry_ring_test
           cc -std=c11 -O2 -Wall -Werror -pthread -o /tmp/shm_ring_test tools/shm_ring_test.c
           /tmp/shm_ring_test
+          cc -std=c11 -O2 -Wall -Werror -o /tmp/sim_ae_test tools/sim_ae_test.c -lm
+          /tmp/sim_ae_test
 
       # Resolve immutable revisions so cache entries are refreshed automatically
       # whenever either upstream repository advances.

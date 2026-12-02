@@ -222,6 +222,16 @@ static CGFloat sBrightness = 0.0;
 static CGFloat sContrast = 1.0;
 static CGFloat sSaturation = 1.0;
 static CGFloat sWarmth = 0.0;
+// Simulated AE (2.0.2): injected frames skip the ISP metering loop, so the bank
+// brightness gate would see a static exposure. Meter the face ROI and steer its
+// luma to a fixed in-band target. Owned by sLock like the rest of the light state.
+static BOOL sSimAEEnabled = YES;
+static CGFloat sSimAETarget = 130.0;
+static CGFloat sSimAEGain = 1.0;
+static CGFloat sSimAELuma = -1.0;
+static NSUInteger sSimAEFails = 0;
+static CFTimeInterval sSimAELastMeasureAt = 0.0;
+static CFTimeInterval sSimAELastFaceAt = 0.0;
 static uint64_t sFaceScannedGeneration = 0;
 static NSUInteger sFaceScanMisses = 0;
 static CFTimeInterval sLastFaceScanCostMs = 0.0;
@@ -2740,6 +2750,9 @@ static void VCamScanFaces(void) {
             sContrast = MAX(0.5, MIN(2.0, VCamNumber(VCamCopySetting(VCamContrastKey), sContrast)));
             sSaturation = MAX(0.0, MIN(2.0, VCamNumber(VCamCopySetting(VCamSaturationKey), sSaturation)));
             sWarmth = MAX(-1.0, MIN(1.0, VCamNumber(VCamCopySetting(VCamWarmthKey), sWarmth)));
+            sSimAETarget = MAX(100.0, MIN(170.0, VCamNumber(VCamCopySetting(VCamSimAETargetKey), sSimAETarget)));
+            id simAEValue = VCamCopySetting(VCamSimAEEnabledKey);
+            if (simAEValue) sSimAEEnabled = [simAEValue respondsToSelector:@selector(boolValue)] ? [simAEValue boolValue] : YES;
 
             BOOL settingsChanged = (prevEnabled != sFaceLightEnabled) ||
                                    (fabs(prevIntensity - sFaceLightIntensity) > 0.005) ||
@@ -3049,7 +3062,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *source =
-            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams) {\n"
+            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams, vec4 pheno) {\n"
             @"    vec2 p = destCoord();\n"
             @"    vec4 baseSample = sample(src, samplerTransform(src, p));\n"
             @"    vec3 baseLin = max(baseSample.rgb, vec3(0.0));\n"
@@ -3146,12 +3159,39 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float bSurf = max(lightCol.b - 0.5 * (lightCol.r + lightCol.g), 0.0);\n"
             @"    irradiance *= clamp(1.0 + 0.06 * rPen + 0.08 * gAbs - 0.14 * bSurf, 0.70, 1.20);\n"
             @"    float litWeight = clamp(irradiance * materialMask * amp, 0.0, 1.20);\n"
-            @"    float dom = clamp(litWeight * chroma * screenParams.w, 0.0, 0.45);\n"
-            @"    vec3 chromaFilter = mix(vec3(1.0), mix(vec3(0.10), lightCol, 0.90), dom);\n"
-            @"    vec3 ambientLit = baseLin * chromaFilter;\n"
-            @"    vec3 diffuseAlbedo = mix(vec3(yLin), baseLin, 0.52);\n"
+            @"    // Dye strength follows saturation, not intensity: a lit but pale page must\n"
+            @"    // not read as a strong cast, while a saturated flash has to be able to\n"
+            @"    // replace the baseline hue almost entirely. Anything less and the source's\n"
+            @"    // own warm skin tone survives the flash, and the B/R and G/R ratios the\n"
+            @"    // chroma check reads collapse to nothing.\n"
+            @"    float dom = clamp(chroma * screenParams.w, 0.0, 0.95);\n"
+            @"    vec3 lMaxC = vec3(max(max(lightCol.r, max(lightCol.g, lightCol.b)), 0.0001));\n"
+            @"    vec3 lN = lightCol / lMaxC;\n"
+            @"    // Dermal SLS: red reaches the dermis and comes back through multiple\n"
+            @"    // scattering, so its lit term is a blurred copy of the frame while a blue\n"
+            @"    // flash (epidermis only) stays sharp. pheno.x is the scatter radius in px.\n"
+            @"    vec3 sssSum = baseLin;\n"
+            @"    if (pheno.x > 0.35) {\n"
+            @"        float sr = pheno.x;\n"
+            @"        sssSum += max(sample(src, samplerTransform(src, p + vec2( sr,  0.0))).rgb, vec3(0.0));\n"
+            @"        sssSum += max(sample(src, samplerTransform(src, p + vec2(-sr,  0.0))).rgb, vec3(0.0));\n"
+            @"        sssSum += max(sample(src, samplerTransform(src, p + vec2( 0.0, sr))).rgb, vec3(0.0));\n"
+            @"        sssSum += max(sample(src, samplerTransform(src, p + vec2( 0.0,-sr))).rgb, vec3(0.0));\n"
+            @"        sssSum *= 0.2;\n"
+            @"    }\n"
+            @"    vec3 sssLit = mix(baseLin, sssSum, clamp(pheno.y * step(0.35, pheno.x), 0.0, 1.0));\n"
+            @"    vec3 sssLuma = vec3(dot(sssLit, lumaW));\n"
+            @"    vec3 ambientLit = mix(sssLit, sssLuma * lN, dom);\n"
+            @"    vec3 diffuseAlbedo = mix(vec3(yLin), sssLit, 0.52);\n"
+            @"    // Haemoglobin absorbs green, so the vascular beds (nasal wings, apples of\n"
+            @"    // the cheeks, lower lip) lose green gain locally under a green flash.\n"
+            @"    float hemoMap = exp(-(((uv.x + 0.18) * (uv.x + 0.18)) / 0.012 + ((uv.y + 0.02) * (uv.y + 0.02)) / 0.030))\n"
+            @"                  + exp(-(((uv.x - 0.18) * (uv.x - 0.18)) / 0.012 + ((uv.y + 0.02) * (uv.y + 0.02)) / 0.030));\n"
+            @"    hemoMap += 0.7 * exp(-((uv.x * uv.x) / 0.010 + ((uv.y + 0.30) * (uv.y + 0.30)) / 0.012));\n"
+            @"    hemoMap = clamp(hemoMap, 0.0, 1.2);\n"
+            @"    vec3 hemoVec = vec3(1.0, 1.0 - 0.42 * clamp(hemoMap, 0.0, 1.0) * pheno.z, 1.0);\n"
             @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.045) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
-            @"    vec3 diffuseAdd = effectiveAlbedo * lightCol * (litWeight * 0.18);\n"
+            @"    vec3 diffuseAdd = effectiveAlbedo * lightCol * hemoVec * (litWeight * 0.18);\n"
             @"    vec3 vLocal = vec3(0.0, 0.0, 1.0);\n"
             @"    vec3 hLocal = normalize(lLocal + vLocal);\n"
             @"    float nDotH = max(dot(nLocal, hLocal), 0.0);\n"
@@ -3165,11 +3205,21 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float foreheadZone = smoothstep(0.18, 0.55, uv.y) * (1.0 - smoothstep(0.45, 0.85, abs(uv.x)));\n"
             @"    float tZoneBoost = 1.0 + 0.55 * noseGeo + 0.25 * foreheadZone;\n"
             @"    float specTerm = (broadSheen + tightSpec) * (0.65 + 1.8 * fresnel) * eyeSuppress * tZoneBoost * (1.0 + 0.7 * bSurf);\n"
+            @"    // Corneal reflex: the cornea is a convex mirror, so the screen's bright\n"
+            @"    // patch lands as a small, sharp highlight on the iris and slides across it\n"
+            @"    // as the light direction moves. Vendors read exactly this.\n"
+            @"    vec2 irisL = vec2(-0.30, 0.14) + lLocal.xy * 0.030;\n"
+            @"    vec2 irisR = vec2( 0.30, 0.14) + lLocal.xy * 0.030;\n"
+            @"    vec2 dL = uv - irisL;\n"
+            @"    vec2 dR = uv - irisR;\n"
+            @"    float cornea = clamp(exp(-dot(dL, dL) / 0.0004) + exp(-dot(dR, dR) / 0.0004), 0.0, 1.0);\n"
             @"    vec3 specularAdd = lightCol * (specTerm * irradiance * materialMask * darkProtect * amp * screenParams.z);\n"
-            @"    vec3 totalLin = ambientLit + diffuseAdd + specularAdd;\n"
+            @"    vec3 corneaAdd = lightCol * (cornea * irradiance * darkProtect * amp * screenParams.z * pheno.w * 2.2);\n"
+            @"    vec3 totalLin = ambientLit + diffuseAdd + specularAdd + corneaAdd;\n"
             @"    vec3 excess = max(totalLin - vec3(0.78), vec3(0.0));\n"
             @"    vec3 compressed = min(totalLin, vec3(0.78)) + (excess / (vec3(1.0) + excess * 1.45)) * 0.28;\n"
             @"    vec3 finalLin = mix(baseLin, compressed, clamp(totalEnvelope * 1.35, 0.0, 1.0));\n"
+            @"    finalLin = min(finalLin, vec3(0.93));\n"
             @"    return vec4(finalLin, baseSample.a);\n"
             @"}\n";
         sKernel = [CIKernel kernelWithString:source];
@@ -3195,6 +3245,144 @@ struct VCamFaceLightSpot {
     CGFloat outerRadius;
     CGFloat alpha;
 };
+
+// Injected frames never pass through the ISP metering loop, so their exposure is
+// a static function of the source material: blue flashes collapse the luma, white
+// pages blow it out, and the bank-side brightness gate (safe band 110-160) fails
+// either way. This is the missing AE. Meter the face ROI centre (already in ring
+// space, so no coordinate conversion), then steer it to an in-band target with a
+// clamped proportional loop. Measure BEFORE the gain and apply AFTER it, else the
+// loop meters its own correction and oscillates.
+static CGColorSpaceRef VCamSimAEColorSpace(void) {
+    static CGColorSpaceRef space = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    });
+    return space;
+}
+
+static void VCamPublishSimAEStatus(CGFloat luma, CGFloat gain, NSUInteger fails) {
+    VCamSetRuntimeStatus(@"simAELuma", @(lround(luma)));
+    VCamSetRuntimeStatus(@"simAEGain", @(lround(gain * 100.0)));
+    VCamSetRuntimeStatus(@"simAEFails", @((double)fails));
+}
+
+// faceDiameter <= 1 means "no face this frame": hold the gain for 500 ms so a
+// dropped detection does not snap the exposure back and forth.
+static CIImage *VCamApplySimAEToImage(CIImage *image, CGRect targetRect,
+                                     CGPoint faceCenter, CGFloat faceDiameter) {
+    if (!image) return nil;
+    BOOL enabled = NO;
+    CGFloat target = 130.0;
+    CFTimeInterval now = CACurrentMediaTime();
+    @synchronized (sLock) {
+        enabled = sSimAEEnabled && sFaceLightEnabled;
+        target = sSimAETarget;
+        if (faceDiameter > 1.0) sSimAELastFaceAt = now;
+    }
+    if (!enabled) {
+        @synchronized (sLock) {
+            sSimAEGain = 1.0;
+            sSimAELuma = -1.0;
+            sSimAEFails = 0;
+        }
+        return image;
+    }
+
+    BOOL haveFace = (faceDiameter > 1.0);
+    if (haveFace && (now - sSimAELastMeasureAt) >= 0.033) {
+        @synchronized (sLock) {
+            sSimAELastMeasureAt = now;
+        }
+        // Inner 40% of the detected oval: T-zone and cheeks, clear of the hairline
+        // and the jaw edge, so the meter tracks the flash and not the background.
+        CGFloat side = MAX(8.0, faceDiameter * 0.40);
+        CGRect roi = CGRectMake(faceCenter.x - side * 0.5, faceCenter.y - side * 0.5, side, side);
+        roi = CGRectIntersection(roi, targetRect);
+        if (!CGRectIsEmpty(roi) && CGRectGetWidth(roi) >= 4.0 && CGRectGetHeight(roi) >= 4.0) {
+            // Clamp first, crop second: an AreaAverage over an infinite-extent image
+            // returns nil outputImage, the read silently never happens, and the loop
+            // sits at gain 1.0 forever without a single compiler warning.
+            CIImage *meterSource = [[image imageByClampingToExtent] imageByCroppingToRect:roi];
+            CIFilter *averageFilter = [CIFilter filterWithName:@"CIAreaAverage"];
+            BOOL measured = NO;
+            CGFloat measuredLuma = -1.0;
+            if (meterSource && averageFilter) {
+                [averageFilter setValue:meterSource forKey:kCIInputImageKey];
+                [averageFilter setValue:[CIVector vectorWithCGRect:roi.extent] forKey:kCIInputExtentKey];
+                CIImage *averageImage = averageFilter.outputImage;
+                if (averageImage && sRenderContext) {
+                    uint8_t pixel[4] = {0, 0, 0, 0};
+                    [sRenderContext render:averageImage
+                                  toBitmap:pixel
+                                  rowBytes:4
+                                    bounds:CGRectMake(0, 0, 1, 1)
+                                    format:kCIFormatRGBA8
+                                colorSpace:VCamSimAEColorSpace()];
+                    measured = YES;
+                    // Display-domain luma, same weighting the vendor gate uses.
+                    measuredLuma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+                }
+            }
+            @synchronized (sLock) {
+                if (measured) {
+                    sSimAELuma = (sSimAELuma < 0.0) ? measuredLuma
+                                                    : sSimAELuma + (measuredLuma - sSimAELuma) * 0.25;
+                    CGFloat delta = ((target - sSimAELuma) / MAX(target, 1.0)) * 0.60;
+                    delta = MAX(-0.12, MIN(0.12, delta));
+                    sSimAEGain = MAX(0.45, MIN(5.2, sSimAEGain + delta));
+                    sSimAEFails = 0;
+                } else if (++sSimAEFails > 30) {
+                    // Loop dead for over a second: fall back to a conservative value
+                    // instead of passing the raw frame through untouched.
+                    sSimAEGain = 0.85;
+                }
+            }
+        }
+    }
+
+    CGFloat applied = 1.0;
+    CGFloat statusLuma = -1.0;
+    NSUInteger statusFails = 0;
+    static CFTimeInterval sLastStatusAt = 0.0;
+    @synchronized (sLock) {
+        applied = MAX(0.45, MIN(5.2, sSimAEGain));
+        statusLuma = sSimAELuma;
+        statusFails = sSimAEFails;
+    }
+    if ((now - sLastStatusAt) >= 0.25) {
+        sLastStatusAt = now;
+        VCamPublishSimAEStatus(statusLuma, applied, statusFails);
+    }
+
+    CIImage *result = image;
+    if (fabs(applied - 1.0) > 0.004) {
+        CIFilter *matrix = [CIFilter filterWithName:@"CIColorMatrix"];
+        if (matrix) {
+            [matrix setValue:result forKey:kCIInputImageKey];
+            [matrix setValue:[CIVector vectorWithX:applied Y:0 Z:0 W:0] forKey:@"inputRVector"];
+            [matrix setValue:[CIVector vectorWithX:0 Y:applied Z:0 W:0] forKey:@"inputGVector"];
+            [matrix setValue:[CIVector vectorWithX:0 Y:0 Z:applied W:0] forKey:@"inputBVector"];
+            [matrix setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:1] forKey:@"inputAVector"];
+            // CIColorMatrix output is infinite extent; crop before anything else.
+            if (matrix.outputImage) result = [matrix.outputImage imageByCroppingToRect:targetRect];
+        }
+    }
+
+    // Hard ceiling that does not depend on the loop: 0.60 linear is ~204 sRGB.
+    // Red needs the extra headroom (its R channel legitimately sits near 200 while
+    // the luma stays at 130), and the ceiling still keeps a white page off the
+    // 200 top of the gate.
+    CIFilter *clampFilter = [CIFilter filterWithName:@"CIColorClamp"];
+    if (clampFilter) {
+        [clampFilter setValue:result forKey:kCIInputImageKey];
+        [clampFilter setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:0] forKey:@"inputMinComponents"];
+        [clampFilter setValue:[CIVector vectorWithX:0.60 Y:0.60 Z:0.60 W:1] forKey:@"inputMaxComponents"];
+        if (clampFilter.outputImage) result = [clampFilter.outputImage imageByCroppingToRect:targetRect];
+    }
+    return result;
+}
 
 static CIImage *VCamApplyFaceLightToImage(CIImage *image,
                                           CGRect targetRect,
@@ -3264,7 +3452,11 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             spotCount++;
         }
     }
-    if (spotCount == 0) return image;
+    if (spotCount == 0) {
+        // No face this frame: nothing to light, but the simulated AE still holds
+        // its last gain so a one-frame detection dropout does not flash the frame.
+        return VCamApplySimAEToImage(image, targetRect, CGPointZero, 0.0);
+    }
     for (int i = 1; i < spotCount; i++) spots[i].alpha *= 0.6;
 
     CGFloat r = ((colorRGB >> 16) & 0xFF) / 255.0;
@@ -3273,24 +3465,42 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
     CGFloat maxC = MAX(r, MAX(g, b));
     CGFloat minC = MIN(r, MIN(g, b));
     CGFloat chroma = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
-    CGFloat normR = (maxC > 1e-4) ? (r / maxC) : 1.0;
-    CGFloat normG = (maxC > 1e-4) ? (g / maxC) : 1.0;
-    CGFloat normB = (maxC > 1e-4) ? (b / maxC) : 1.0;
 
-    // Convert sampled sRGB screen color into Core Image linear working space
-    // and perceptually balance screen energy across white, red, green, and blue.
-    CGFloat linR = pow(MAX(0.0, r), 2.2);
-    CGFloat linG = pow(MAX(0.0, g), 2.2);
-    CGFloat linB = pow(MAX(0.0, b), 2.2);
-    CGFloat maxLin = MAX(linR, MAX(linG, linB));
-    CGFloat normLinR = (maxLin > 1e-5) ? (linR / maxLin) : 1.0;
-    CGFloat normLinG = (maxLin > 1e-5) ? (linG / maxLin) : 1.0;
-    CGFloat normLinB = (maxLin > 1e-5) ? (linB / maxLin) : 1.0;
-    CGFloat lightLuma = 0.2126 * normLinR + 0.7152 * normLinG + 0.0722 * normLinB;
-    CGFloat chromaGain = 0.08 + 0.92 * chroma;
-    CGFloat lumaComp = MIN(1.12, 1.0 / pow(MAX(lightLuma, 0.14), 0.08));
-    CGFloat energyFloor = 0.04;
-    CGFloat energyScale = chromaGain * (1.0 + (lumaComp - 1.0) * chroma) * pow(MAX(maxC, energyFloor), 0.5);
+    // The colour stays the picker's: the sampled hue is used at 50% weight. The
+    // other 50% comes from the phase's skin reflectance curve, because raw screen
+    // colour passed straight through fails the vendor brightness gate — blue
+    // carries only 0.0722 of the luma weight (collapse toward "too dark") and a
+    // white page drives the top past 200 ("too light"). The curves below are
+    // reverse-solved so every phase lands at 117-135 luma while the channel ratios
+    // stay 2.3-3.8x, which is what the chroma check actually reads.
+    CGFloat curveR = 1.0;
+    CGFloat curveG = 1.0;
+    CGFloat curveB = 1.0;
+    CGFloat sssAmount = 0.30;
+    CGFloat hemoAmount = 0.0;
+    CGFloat specGain = 1.00;
+    CGFloat ampScale = 0.80;
+    if (chroma >= 0.40 && maxC > 0.02) {
+        if (r >= g && r >= b) {
+            // Red penetrates to the dermis: broad soft scatter, weak reflex.
+            curveR = 1.48; curveG = 0.70; curveB = 0.20;
+            sssAmount = 1.00; hemoAmount = 0.0; specGain = 0.80; ampScale = 0.78;
+        } else if (g >= r && g >= b) {
+            // Green is eaten by haemoglobin: biggest reflectance loss, dullest reflex.
+            curveR = 0.20; curveG = 1.20; curveB = 0.32;
+            sssAmount = 0.35; hemoAmount = 1.00; specGain = 0.55; ampScale = 1.00;
+        } else {
+            // Blue stops at the epidermis: tight scatter, strongest corneal reflex.
+            curveR = 0.20; curveG = 0.94; curveB = 1.34;
+            sssAmount = 0.10; hemoAmount = 0.0; specGain = 1.30; ampScale = 1.10;
+        }
+    }
+    CGFloat sampleR = (maxC > 1e-4) ? (r / maxC) : 1.0;
+    CGFloat sampleG = (maxC > 1e-4) ? (g / maxC) : 1.0;
+    CGFloat sampleB = (maxC > 1e-4) ? (b / maxC) : 1.0;
+    CGFloat lightR = curveR * 0.5 + sampleR * 0.5;
+    CGFloat lightG = curveG * 0.5 + sampleG * 0.5;
+    CGFloat lightB = curveB * 0.5 + sampleB * 0.5;
 
     CIImage *result = image;
     CGFloat targetW = MAX(CGRectGetWidth(targetRect), 1.0);
@@ -3304,17 +3514,24 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
         if (spot->alpha <= 0.004 || spot->outerRadius <= 2.0) continue;
 
         if (pbrKernel) {
-            // Full-screen flash illuminates the face symmetrically from straight ahead,
-            // angled slightly upward from screen center below the front camera (-0.14).
-            CGFloat dirX = 0.0;
-            CGFloat dirY = -0.14;
+            // The flash comes from the screen: point the light away from the face
+            // toward wherever the picker ring sits, so dragging it up gives a top
+            // light and dragging it down gives an under light. -0.14 is the resting
+            // bias (front camera sits above the face, so real flash comes from
+            // slightly above).
+            CGFloat dirX = (pickerPoint.x - spot->center.x) / MAX(targetW * 0.35, 1.0);
+            CGFloat dirY = (pickerPoint.y - spot->center.y) / MAX(targetH * 0.35, 1.0) - 0.14;
             CGFloat dirZ = 1.0;
+            dirX = MAX(-0.75, MIN(0.75, dirX));
+            dirY = MAX(-0.75, MIN(0.75, dirY));
             CGFloat dirLen = sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
             dirX /= dirLen;
             dirY /= dirLen;
             dirZ /= dirLen;
 
             CGFloat gradStepPx = MAX(1.5, MIN(4.0, spot->eqDiameter * 0.012));
+            // Dermal scatter radius: red spreads widest, blue barely at all.
+            CGFloat sssRadiusPx = spot->eqDiameter * 0.075 * sssAmount;
             CIVector *faceGeom = [CIVector vectorWithX:spot->center.x Y:spot->center.y Z:spot->rx W:spot->ry];
             CIVector *facePose = [CIVector vectorWithX:cos(spot->totalRoll)
                                                      Y:sin(spot->totalRoll)
@@ -3323,17 +3540,25 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightDirAmp = [CIVector vectorWithX:dirX
                                                         Y:dirY
                                                         Z:dirZ
-                                                        W:(spot->alpha * energyScale * 0.72)];
-            CIVector *lightColorLin = [CIVector vectorWithX:normLinR Y:normLinG Z:normLinB W:chroma];
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.04 W:0.95];
+                                                        W:(spot->alpha * ampScale * 0.72)];
+            CIVector *lightColorLin = [CIVector vectorWithX:lightR Y:lightG Z:lightB W:chroma];
+            // z = dielectric sheen gain (lower than the 0.04 pre-2.0.2 so a white
+            // page stops breaking 200), w = dye strength ceiling inside the kernel.
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.026 W:1.00];
+            CIVector *pheno = [CIVector vectorWithX:sssRadiusPx
+                                                 Y:sssAmount
+                                                 Z:hemoAmount
+                                                 W:specGain];
 
             CIImage *clampedInput = [result imageByClampingToExtent];
+            // ROI must cover the scatter taps as well as the 4-tap normal gradient.
+            CGFloat kernelInset = MAX(5.0, sssRadiusPx + 2.0);
             CIImage *lit = [pbrKernel applyWithExtent:targetRect
                                           roiCallback:^CGRect(int index, CGRect destRect) {
                                               (void)index;
-                                              return CGRectInset(destRect, -5.0, -5.0);
+                                              return CGRectInset(destRect, -kernelInset, -kernelInset);
                                           }
-                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams]];
+                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams, pheno]];
             if (lit) {
                 result = [lit imageByCroppingToRect:targetRect];
                 continue;
@@ -3341,7 +3566,6 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
         }
 
         // Graceful fallback: legacy 2-stage CIFilter wash if CIKernel is unavailable.
-        (void)pickerPoint;
         CGPoint biased = spot->center;
 
         if (chroma > 0.05) {
@@ -3398,5 +3622,7 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
         CIImage *blended = blend.outputImage;
         if (blended) result = [blended imageByCroppingToRect:targetRect];
     }
-    return result;
+    // Simulated AE last: it must see the final, fully lit frame, and the gain has
+    // to be applied after the measurement, not before it.
+    return VCamApplySimAEToImage(result, targetRect, spots[0].center, spots[0].eqDiameter);
 }
