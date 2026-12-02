@@ -23,7 +23,6 @@
 // calls the brightness helper before its definition).
 struct VCamAppOptParams;
 static const struct VCamAppOptParams *VCamAppOptParamsForProfile(int profile);
-static BOOL VCamAppOptProfileIsBocom(void);
 static CGFloat VCamAppOptBrightnessDelta(void);
 
 // Shared with the SpringBoard menu through settings.plist.
