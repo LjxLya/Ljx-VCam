@@ -3202,15 +3202,15 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    hemoMap += 0.7 * exp(-((uv.x * uv.x) / 0.010 + ((uv.y + 0.30) * (uv.y + 0.30)) / 0.012));\n"
             @"    hemoMap = clamp(hemoMap, 0.0, 1.2);\n"
             @"    vec3 hemoVec = vec3(1.0, 1.0 - 0.42 * clamp(hemoMap, 0.0, 1.0) * pheno.z, 1.0);\n"
-            @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.025) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
-            @"    vec3 diffuseAdd = effectiveAlbedo * lightCol * hemoVec * (litWeight * 0.18);\n"
+            @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.075) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
+            @"    vec3 diffuseAdd = effectiveAlbedo * lightCol * hemoVec * (litWeight * 0.75);\n"
             @"    vec3 vLocal = vec3(0.0, 0.0, 1.0);\n"
             @"    vec3 hLocal = normalize(lLocal + vLocal);\n"
             @"    float nDotH = max(dot(nLocal, hLocal), 0.0);\n"
             @"    float nDotV = max(dot(nLocal, vLocal), 0.0);\n"
             @"    float fresnel = 0.03 + 0.97 * pow(max(1.0 - nDotV, 0.0001), 4.0);\n"
             @"    float broadSheen = pow(max(nDotH, 0.0001), 7.0) * 0.55;\n"
-            @"    float tightSpec = pow(max(nDotH, 0.0001), 24.0) * 0.15;\n"
+            @"    float tightSpec = pow(max(nDotH, 0.0001), 24.0) * 0.85;\n"
             @"    float eyeL = exp(-(((uv.x + 0.30) * (uv.x + 0.30)) / 0.032 + ((uv.y - 0.14) * (uv.y - 0.14)) / 0.022));\n"
             @"    float eyeR = exp(-(((uv.x - 0.30) * (uv.x - 0.30)) / 0.032 + ((uv.y - 0.14) * (uv.y - 0.14)) / 0.022));\n"
             @"    float eyeSuppress = 1.0 - 0.78 * clamp(eyeL + eyeR, 0.0, 1.0);\n"
@@ -3492,18 +3492,21 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
     CGFloat hemoAmount = 0.0;
     CGFloat specGain = 1.00;
     CGFloat ampScale = 0.80;
+    CGFloat domScale = 1.00;
     if (chroma >= 0.40 && maxC > 0.02) {
         if (r >= g && r >= b) {
             // Red penetrates to the dermis: broad soft scatter, weak reflex.
             curveR = 1.45; curveG = 0.40; curveB = 0.13;
+            domScale = 0.68;
             sssAmount = 1.00; hemoAmount = 0.0; specGain = 0.80; ampScale = 0.78;
         } else if (g >= r && g >= b) {
             // Green is eaten by haemoglobin: biggest reflectance loss, dullest reflex.
             curveR = 0.18; curveG = 1.16; curveB = 0.28;
+            domScale = 0.68;
             sssAmount = 0.35; hemoAmount = 1.00; specGain = 0.55; ampScale = 1.00;
         } else {
             // Blue stops at the epidermis: tight scatter, strongest corneal reflex.
-            curveR = 0.18; curveG = 0.88; curveB = 1.30;
+            curveR = 0.10; curveG = 0.60; curveB = 1.28;
             sssAmount = 0.10; hemoAmount = 0.0; specGain = 1.30; ampScale = 1.10;
         }
     }
@@ -3556,7 +3559,7 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightColorLin = [CIVector vectorWithX:lightR Y:lightG Z:lightB W:chroma];
             // z = dielectric sheen gain (lower than the 0.04 pre-2.0.2 so a white
             // page stops breaking 200), w = dye strength ceiling inside the kernel.
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.15 Z:0.036 W:1.00];
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.15 Z:0.036 W:domScale];
             CIVector *pheno = [CIVector vectorWithX:sssRadiusPx
                                                  Y:sssAmount
                                                  Z:hemoAmount
