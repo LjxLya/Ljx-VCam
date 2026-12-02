@@ -3263,8 +3263,8 @@ static CGColorSpaceRef VCamSimAEColorSpace(void) {
 }
 
 static void VCamPublishSimAEStatus(CGFloat luma, CGFloat gain, NSUInteger fails) {
-    VCamSetRuntimeStatus(@"simAELuma", @(lround(luma)));
-    VCamSetRuntimeStatus(@"simAEGain", @(lround(gain * 100.0)));
+    VCamSetRuntimeStatus(@"simAELuma", @((long)llround(luma)));
+    VCamSetRuntimeStatus(@"simAEGain", @((long)llround(gain * 100.0)));
     VCamSetRuntimeStatus(@"simAEFails", @((double)fails));
 }
 
@@ -3310,7 +3310,7 @@ static CIImage *VCamApplySimAEToImage(CIImage *image, CGRect targetRect,
             CGFloat measuredLuma = -1.0;
             if (meterSource && averageFilter) {
                 [averageFilter setValue:meterSource forKey:kCIInputImageKey];
-                [averageFilter setValue:[CIVector vectorWithCGRect:roi.extent] forKey:kCIInputExtentKey];
+                [averageFilter setValue:[CIVector vectorWithCGRect:roi] forKey:kCIInputExtentKey];
                 CIImage *averageImage = averageFilter.outputImage;
                 if (averageImage && sRenderContext) {
                     uint8_t pixel[4] = {0, 0, 0, 0};
@@ -3570,9 +3570,13 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
 
         if (chroma > 0.05) {
             CGFloat castStrength = MIN(0.90, spot->alpha * 0.88 * chroma);
-            CGFloat mulR = MAX(0.06, 1.0 - castStrength * (1.0 - normR));
-            CGFloat mulG = MAX(0.06, 1.0 - castStrength * (1.0 - normG));
-            CGFloat mulB = MAX(0.06, 1.0 - castStrength * (1.0 - normB));
+            CGFloat fbMax = MAX(lightR, MAX(lightG, lightB));
+            CGFloat fbR = (fbMax > 1e-4) ? (lightR / fbMax) : 1.0;
+            CGFloat fbG = (fbMax > 1e-4) ? (lightG / fbMax) : 1.0;
+            CGFloat fbB = (fbMax > 1e-4) ? (lightB / fbMax) : 1.0;
+            CGFloat mulR = MAX(0.06, 1.0 - castStrength * (1.0 - fbR));
+            CGFloat mulG = MAX(0.06, 1.0 - castStrength * (1.0 - fbG));
+            CGFloat mulB = MAX(0.06, 1.0 - castStrength * (1.0 - fbB));
             CIColor *castCore = [CIColor colorWithRed:mulR green:mulG blue:mulB alpha:1.0];
             CIColor *identityWhite = [CIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:1.0];
 
