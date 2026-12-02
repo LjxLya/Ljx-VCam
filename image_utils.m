@@ -3039,6 +3039,7 @@ static CGFloat const kSimAETargetLuma = 135.0;
 static CGFloat sSimAEGain = 1.0;
 static CGFloat sSimAESmoothedLuma = -1.0;
 static CFTimeInterval sSimAELastSampleAt = 0.0;
+static NSInteger sSimAESampleFails = 0;
 
 // Runs on sRenderQueue (serial). Returns the gain to apply to this frame.
 static CGFloat VCamSimulatedExposureGain(CIImage *image, CGRect region) {
@@ -3048,8 +3049,11 @@ static CGFloat VCamSimulatedExposureGain(CIImage *image, CGRect region) {
         CGFloat luma = -1.0;
         CIFilter *avg = [CIFilter filterWithName:@"CIAreaAverage"];
         if (avg && sRenderContext) {
-            [avg setValue:[image imageByClampingToExtent] forKey:kCIInputImageKey];
-            [avg setValue:[CIVector vectorWithCGRect:region] forKey:kCIInputExtentKey];
+            // CIAreaAverage needs a finite extent: crop first, then clamp so the
+            // sampler never reads outside the ROI (infinite input -> nil output).
+            CIImage *roi = [[image imageByClampingToExtent] imageByCroppingToRect:region];
+            [avg setValue:roi forKey:kCIInputImageKey];
+            [avg setValue:[CIVector vectorWithCGRect:roi.extent] forKey:kCIInputExtentKey];
             CIImage *out = avg.outputImage;
             if (out) {
                 uint8_t px[4] = {0, 0, 0, 0};
@@ -3063,17 +3067,31 @@ static CGFloat VCamSimulatedExposureGain(CIImage *image, CGRect region) {
             }
         }
         if (luma >= 0.0) {
+            sSimAESampleFails = 0;
             sSimAESmoothedLuma = (sSimAESmoothedLuma < 0.0)
                 ? luma
                 : (sSimAESmoothedLuma + (luma - sSimAESmoothedLuma) * 0.25);
-        } else if (sSimAESmoothedLuma > 0.0) {
-            sSimAESmoothedLuma += (kSimAETargetLuma - sSimAESmoothedLuma) * 0.02;
+        } else {
+            sSimAESampleFails++;
+            if (sSimAESampleFails > 30) {
+                // Sampling is dead: fall back to a conservative dim so a bright
+                // source can never keep blowing the upper gate.
+                sSimAEGain += (0.85 - sSimAEGain) * 0.08;
+            } else if (sSimAESmoothedLuma > 0.0) {
+                sSimAESmoothedLuma += (kSimAETargetLuma - sSimAESmoothedLuma) * 0.02;
+            }
         }
     }
-    if (sSimAESmoothedLuma <= 0.0) return sSimAEGain;
+    if (sSimAESmoothedLuma <= 0.0) {
+        VCamSetRuntimeStatus(@"simAEgain", @(lround(sSimAEGain * 100.0)));
+        return sSimAEGain;
+    }
     CGFloat err = (kSimAETargetLuma - sSimAESmoothedLuma) / kSimAETargetLuma;
-    CGFloat step = MAX(-0.12, MIN(0.12, err * 0.35));
+    CGFloat step = MAX(-0.18, MIN(0.18, err * 0.35));
     sSimAEGain = MAX(0.45, MIN(3.2, sSimAEGain * (1.0 + step)));
+    VCamSetRuntimeStatus(@"simAEluma", @(lround(sSimAESmoothedLuma)));
+    VCamSetRuntimeStatus(@"simAEgain", @(lround(sSimAEGain * 100.0)));
+    VCamSetRuntimeStatus(@"simAEfails", @(sSimAESampleFails));
     return sSimAEGain;
 }
 
@@ -3477,15 +3495,16 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightColorLin = [CIVector vectorWithX:normLinR Y:normLinG Z:normLinB W:chroma];
             const struct VCamAppOptParams *appOpt = VCamAppOptParamsForProfile(VCamAppOptProfileID());
             BOOL bocom = (appOpt == &kVCamAppOptBocom);
-            // Bocom: softer specular (0.026) and a 0.93 output ceiling so white
-            // flashes stop clipping past the bank's upper brightness gate.
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:(bocom ? 0.026 : 0.04) W:0.95];
+            // Bocom: much softer specular (0.016) and a hard 0.58 linear ceiling
+            // (~200 sRGB) so white flashes cannot pass the upper brightness gate
+            // even if the AE loop fails; mid-tones are untouched by min().
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:(bocom ? 0.016 : 0.04) W:0.95];
             CIVector *appOptVector = [CIVector vectorWithX:appOpt->bleedR
                                                       Y:appOpt->bleedG
                                                       Z:appOpt->bleedB
                                                       W:appOpt->eyeGlint];
             CIVector *tune = [CIVector vectorWithX:(bocom ? 0.5 : 0.0)
-                                                 Y:(bocom ? 0.93 : 1.0)
+                                                 Y:(bocom ? 0.58 : 1.0)
                                                  Z:0.0
                                                  W:0.0];
             CIImage *clampedInput = [result imageByClampingToExtent];
