@@ -18,6 +18,14 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
+// 2.0.2 APP optimization (Bocom): forward declarations for the per-app
+// profile table defined lower in this file (the color-enhancement path
+// calls the brightness helper before its definition).
+struct VCamAppOptParams;
+static const struct VCamAppOptParams *VCamAppOptParamsForProfile(int profile);
+static BOOL VCamAppOptProfileIsBocom(void);
+static CGFloat VCamAppOptBrightnessDelta(void);
+
 // Shared with the SpringBoard menu through settings.plist.
 typedef NS_ENUM(NSUInteger, VCamMode) {
     VCamModeNone = 0,

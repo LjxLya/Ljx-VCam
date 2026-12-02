@@ -121,6 +121,17 @@ static void VCamLockCameraFocusIfNeeded(void) {
     });
 }
 
+// 2.0.2 APP optimization (Bocom): the exposure-offset locking APIs are hidden
+// from this deployment target's SDK headers (iPhoneOS16.5 @ iOS 15.0 target),
+// so declare them informally and probe at runtime; devices without them fall
+// back to plain AVCaptureExposureModeLocked.
+@protocol VCamExposureOffsetLocking <NSObject>
+- (BOOL)isLockingExposureWithCustomOffsetSupported;
+- (float)offset;
+- (void)setExposureModeLockedWithOffset:(float)offset
+                       completionHandler:(void (^)(void))completionHandler;
+@end
+
 // 2.0.2 APP optimization (Bocom): the bank's flash sequence can make continuous
 // AE chase the screen color and double the shader brightness dip. Lock AE once
 // replacement is active (profile-gated; mirrors the focus-lock pattern above).
@@ -136,11 +147,14 @@ static void VCamLockExposureOnDevice(AVCaptureDevice *device) {
     if (!device) return;
     if (![device isExposureModeSupported:AVCaptureExposureModeLocked]) return;
 
+    BOOL hasOffsetAPI = [device respondsToSelector:@selector(isLockingExposureWithCustomOffsetSupported)];
+    id<VCamExposureOffsetLocking> offsetDevice = hasOffsetAPI ? (id<VCamExposureOffsetLocking>)device : nil;
+
     BOOL needsLock = device.exposureMode != AVCaptureExposureModeLocked ||
                      device.isAdjustingExposure;
-    if (!needsLock && sHasPinnedExposure &&
-        [device isLockingExposureWithCustomOffsetSupported] &&
-        fabsf(device.offset - sPinnedExposureOffset) > 0.002f) {
+    if (!needsLock && sHasPinnedExposure && hasOffsetAPI &&
+        [offsetDevice isLockingExposureWithCustomOffsetSupported] &&
+        fabsf(offsetDevice.offset - sPinnedExposureOffset) > 0.002f) {
         needsLock = YES;
     }
     if (!needsLock) return;
@@ -151,19 +165,21 @@ static void VCamLockExposureOnDevice(AVCaptureDevice *device) {
         return;
     }
 
-    if ([device isLockingExposureWithCustomOffsetSupported]) {
+    if (hasOffsetAPI && [offsetDevice isLockingExposureWithCustomOffsetSupported]) {
         if (!sHasPinnedExposure || isnan(sPinnedExposureOffset)) {
-            sPinnedExposureOffset = device.offset;
+            sPinnedExposureOffset = offsetDevice.offset;
             sHasPinnedExposure = YES;
         }
-        [device setExposureModeLockedWithOffset:sPinnedExposureOffset completionHandler:nil];
+        [offsetDevice setExposureModeLockedWithOffset:sPinnedExposureOffset completionHandler:nil];
     } else {
         device.exposureMode = AVCaptureExposureModeLocked;
     }
 
     [device unlockForConfiguration];
     VCamSetRuntimeStatus(@"exposureLock", @"locked");
-    VCamSetRuntimeStatus(@"exposureOffset", @(sHasPinnedExposure ? sPinnedExposureOffset : device.offset));
+    VCamSetRuntimeStatus(@"exposureOffset",
+                         @(sHasPinnedExposure ? sPinnedExposureOffset
+                                               : (hasOffsetAPI ? offsetDevice.offset : 0.0f)));
 }
 
 static void VCamLockCameraExposureIfNeeded(void) {
@@ -236,7 +252,7 @@ static void VCamLockCameraExposureIfNeeded(void) {
 
 - (void)setExposureMode:(AVCaptureExposureMode)mode {
     if (VCamAppOptProfileIsBocom() &&
-        (mode == AVCaptureExposureModeContinuousAutoExposure || mode == AVCaptureExposureModeAutoExposure) &&
+        (mode == AVCaptureExposureModeContinuousAutoExposure || mode == AVCaptureExposureModeAutoExpose) &&
         [self isExposureModeSupported:AVCaptureExposureModeLocked]) {
         mode = AVCaptureExposureModeLocked;
     }
