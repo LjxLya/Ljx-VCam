@@ -2201,10 +2201,10 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
                 sFlashEarlyRelease = NO;
                 sFlashDesat = 1.0f;
             }
-            if (sFlashReleaseGain > 0.20f) {
-                sFlashReleaseGain = fmaxf(0.20f, sFlashReleaseGain - 8.0f * dt);
+            if (sFlashReleaseGain > 0.45f) {
+                sFlashReleaseGain = fmaxf(0.45f, sFlashReleaseGain - 4.0f * dt);
             } else {
-                sFlashReleaseGain = fminf(0.20f, sFlashReleaseGain + 4.0f * dt);
+                sFlashReleaseGain = fminf(0.45f, sFlashReleaseGain + 3.0f * dt);
             }
         } else {
             if (sFlashNeutralReleased) {
@@ -2230,7 +2230,7 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
                 // 2.0.2 APP optimization (Bocom): the bank holds each flash color
                 // 0.5–0.75 s, so a 300 ms hold releases the gain mid-flash and
                 // kinks the face brightness curve; 900 ms covers the longest color
-                // while white pages (10 s+) still converge to the 0.20 neutral gain.
+                // while white pages (10 s+) still converge to the 0.45 neutral gain.
                 sFlashNeutralReleased = YES;
                 sFlashEarlyRelease = YES;
                 sFlashDesat = 0.0f;

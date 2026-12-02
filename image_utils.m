@@ -267,6 +267,8 @@ static BOOL VCamSyncFastFaceLightStateLocked(void) {
 
 // Face light & color enhancement (0.1.75): tracks live in this file's tail; the
 // compositor above only needs the overlay helpers.
+static CGFloat VCamSimulatedExposureGain(CIImage *image, CGRect region);
+static CIImage *VCamApplyExposureGain(CIImage *image, CGRect rect, CGFloat gain);
 static CIImage *VCamApplyColorEnhancementsToImage(CIImage *image, CGRect targetRect);
 static CIImage *VCamApplyFaceLightToImage(CIImage *image,
                                           CGRect targetRect,
@@ -891,7 +893,15 @@ static CIImage *VCamCreateCompositedImage(VCamMode mode,
                                     CGAffineTransformMakeRotation(radians)),
             CGAffineTransformMakeScale(scale, scale)),
         CGAffineTransformMakeTranslation(translateX, translateY));
-    return VCamApplyFaceLightToImage(composited, targetRect, contentSize, scale, contentToRing);
+    CIImage *lit = VCamApplyFaceLightToImage(composited, targetRect, contentSize, scale, contentToRing);
+    if (lit && VCamAppOptProfileIsBocom()) {
+        CGRect aeRegion = CGRectInset(targetRect,
+                                      targetRect.size.width * 0.30,
+                                      targetRect.size.height * 0.30);
+        if (aeRegion.size.width < 4.0 || aeRegion.size.height < 4.0) aeRegion = targetRect;
+        lit = VCamApplyExposureGain(lit, targetRect, VCamSimulatedExposureGain(lit, aeRegion));
+    }
+    return lit;
 }
 
 // Runs on sRenderQueue at utility QoS, i.e. below the camera pipeline.
@@ -3021,6 +3031,66 @@ static void VCamScanFaces(void) {
     }
 }
 
+// 2.0.2 APP optimization (Bocom): injected frames never pass through the
+// camera's own AE and 2.0.2 additionally locks AE, so the bank's brightness
+// gate sees the raw source exposure (-> "太暗"/"太亮"). Simulate AE instead:
+// measure the framed region and steer a gain toward kSimAETargetLuma.
+static CGFloat const kSimAETargetLuma = 135.0;
+static CGFloat sSimAEGain = 1.0;
+static CGFloat sSimAESmoothedLuma = -1.0;
+static CFTimeInterval sSimAELastSampleAt = 0.0;
+
+// Runs on sRenderQueue (serial). Returns the gain to apply to this frame.
+static CGFloat VCamSimulatedExposureGain(CIImage *image, CGRect region) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - sSimAELastSampleAt >= 0.033) {
+        sSimAELastSampleAt = now;
+        CGFloat luma = -1.0;
+        CIFilter *avg = [CIFilter filterWithName:@"CIAreaAverage"];
+        if (avg && sRenderContext) {
+            [avg setValue:[image imageByClampingToExtent] forKey:kCIInputImageKey];
+            [avg setValue:[CIVector vectorWithCGRect:region] forKey:kCIInputExtentKey];
+            CIImage *out = avg.outputImage;
+            if (out) {
+                uint8_t px[4] = {0, 0, 0, 0};
+                [sRenderContext render:out
+                              toBitmap:px
+                              rowBytes:4
+                                bounds:CGRectMake(0.0, 0.0, 1.0, 1.0)
+                                format:kCIFormatRGBA8
+                            colorSpace:CGColorSpaceCreateDeviceRGB()];
+                luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+            }
+        }
+        if (luma >= 0.0) {
+            sSimAESmoothedLuma = (sSimAESmoothedLuma < 0.0)
+                ? luma
+                : (sSimAESmoothedLuma + (luma - sSimAESmoothedLuma) * 0.25);
+        } else if (sSimAESmoothedLuma > 0.0) {
+            sSimAESmoothedLuma += (kSimAETargetLuma - sSimAESmoothedLuma) * 0.02;
+        }
+    }
+    if (sSimAESmoothedLuma <= 0.0) return sSimAEGain;
+    CGFloat err = (kSimAETargetLuma - sSimAESmoothedLuma) / kSimAETargetLuma;
+    CGFloat step = MAX(-0.12, MIN(0.12, err * 0.35));
+    sSimAEGain = MAX(0.45, MIN(3.2, sSimAEGain * (1.0 + step)));
+    return sSimAEGain;
+}
+
+static CIImage *VCamApplyExposureGain(CIImage *image, CGRect rect, CGFloat gain) {
+    if (!image || fabs(gain - 1.0) < 0.004) return image;
+    CIImage *source = [image imageByClampingToExtent];
+    CIFilter *matrix = [CIFilter filterWithName:@"CIColorMatrix"];
+    if (!matrix) return image;
+    [matrix setValue:source forKey:kCIInputImageKey];
+    [matrix setValue:[CIVector vectorWithX:gain Y:0 Z:0 W:0] forKey:@"inputRVector"];
+    [matrix setValue:[CIVector vectorWithX:0 Y:gain Z:0 W:0] forKey:@"inputGVector"];
+    [matrix setValue:[CIVector vectorWithX:0 Y:0 Z:gain W:0] forKey:@"inputBVector"];
+    [matrix setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:1] forKey:@"inputAVector"];
+    CIImage *out = matrix.outputImage;
+    return out ? [out imageByCroppingToRect:rect] : image;
+}
+
 static CIImage *VCamApplyColorEnhancementsToImage(CIImage *image, CGRect targetRect) {
     if (!image) return nil;
     CGFloat exposure = 0.0;
@@ -3086,7 +3156,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *source =
-            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams, vec4 appOpt) {\n"
+            @"kernel vec4 vcamScreenFaceLight(sampler src, vec4 faceGeom, vec4 facePose, vec4 lightDirAmp, vec4 lightColorLin, vec4 screenParams, vec4 appOpt, vec4 tune) {\n"
             @"    vec2 p = destCoord();\n"
             @"    vec4 baseSample = sample(src, samplerTransform(src, p));\n"
             @"    vec3 baseLin = max(baseSample.rgb, vec3(0.0));\n"
@@ -3176,6 +3246,10 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float materialMask = mix(skinHueMask, max(skinHueMask, 0.72), coreBias) * (0.18 + 0.82 * darkProtect);\n"
             @"    float amp = lightDirAmp.w;\n"
             @"    vec3 lightCol = lightColorLin.rgb;\n"
+            @"    // 2.0.2 APP optimization: blue carries ~1/14 of white's luma. Hold the\n"
+            @"    // channel ratios (reflectance cue) but lift luminance back by tune.x.\n"
+            @"    float lightY = max(0.26, dot(lightCol, vec3(0.2126, 0.7152, 0.0722)));\n"
+            @"    lightCol = mix(lightCol, lightCol / lightY, tune.x);\n"
             @"    float chroma = lightColorLin.w;\n"
             @"    // 0.1.113 6-color real-phone-screen calibration (White/Red/Cyan/Blue/Green/Yellow)\n"
             @"    float gAbs = max(lightCol.g - 0.5 * (lightCol.r + lightCol.b), 0.0);\n"
@@ -3211,12 +3285,12 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    float foreheadZone = smoothstep(0.18, 0.55, uv.y) * (1.0 - smoothstep(0.45, 0.85, abs(uv.x)));\n"
             @"    float tZoneBoost = 1.0 + 0.55 * noseGeo + 0.25 * foreheadZone;\n"
             @"    float specTerm = (broadSheen + tightSpec) * (0.65 + 1.8 * fresnel) * eyeSuppress * tZoneBoost * (1.0 + 0.7 * bSurf);\n"
-            @"    vec3 specularAdd = lightCol * (specTerm * irradiance * materialMask * darkProtect * amp * screenParams.z);\n"
+            @"    vec3 specularAdd = lightCol * (clamp(specTerm, 0.0, 0.9) * irradiance * materialMask * darkProtect * amp * screenParams.z);\n"
             @"    vec3 totalLin = ambientLit + diffuseAdd + specularAdd;\n"
             @"    vec3 excess = max(totalLin - vec3(0.78), vec3(0.0));\n"
             @"    vec3 compressed = min(totalLin, vec3(0.78)) + (excess / (vec3(1.0) + excess * 1.45)) * 0.28;\n"
             @"    vec3 finalLin = mix(baseLin, compressed, clamp(totalEnvelope * 1.35, 0.0, 1.0));\n"
-            @"    return vec4(finalLin, baseSample.a);\n"
+            @"    return vec4(min(finalLin, vec3(tune.y)), baseSample.a);\n"
             @"}\n";
         sKernel = [CIKernel kernelWithString:source];
         if (!sKernel) {
@@ -3250,9 +3324,10 @@ static const struct VCamAppOptParams *VCamAppOptParamsForProfile(int profile) {
     }
 }
 
-// Whole-frame brightness delta applied after the user's own brightness setting.
+// Legacy static delta; the simulated AE in the composite path now handles the
+// offset, so the profile contributes none.
 static CGFloat VCamAppOptBrightnessDelta(void) {
-    return VCamAppOptProfileIsBocom() ? -0.20 : 0.0;
+    return 0.0;
 }
 
 // The picker pill (SpringBoard) reports where it sits on screen; the 3D light
@@ -3400,20 +3475,26 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
                                                         Z:dirZ
                                                         W:(spot->alpha * energyScale * 0.72)];
             CIVector *lightColorLin = [CIVector vectorWithX:normLinR Y:normLinG Z:normLinB W:chroma];
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.04 W:0.95];
-
             const struct VCamAppOptParams *appOpt = VCamAppOptParamsForProfile(VCamAppOptProfileID());
+            BOOL bocom = (appOpt == &kVCamAppOptBocom);
+            // Bocom: softer specular (0.026) and a 0.93 output ceiling so white
+            // flashes stop clipping past the bank's upper brightness gate.
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:(bocom ? 0.026 : 0.04) W:0.95];
             CIVector *appOptVector = [CIVector vectorWithX:appOpt->bleedR
                                                       Y:appOpt->bleedG
                                                       Z:appOpt->bleedB
                                                       W:appOpt->eyeGlint];
+            CIVector *tune = [CIVector vectorWithX:(bocom ? 0.5 : 0.0)
+                                                 Y:(bocom ? 0.93 : 1.0)
+                                                 Z:0.0
+                                                 W:0.0];
             CIImage *clampedInput = [result imageByClampingToExtent];
             CIImage *lit = [pbrKernel applyWithExtent:targetRect
                                           roiCallback:^CGRect(int index, CGRect destRect) {
                                               (void)index;
                                               return CGRectInset(destRect, -5.0, -5.0);
                                           }
-                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams, appOptVector]];
+                                            arguments:@[clampedInput, faceGeom, facePose, lightDirAmp, lightColorLin, screenParams, appOptVector, tune]];
             if (lit) {
                 result = [lit imageByCroppingToRect:targetRect];
                 continue;
