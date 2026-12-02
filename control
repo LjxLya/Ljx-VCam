@@ -1,6 +1,6 @@
 Package: com.tinysweet.vcamios
 Name: Ljx-VCam
-Version: 2.0.2
+Version: 2.0.3
 Architecture: iphoneos-arm64
 Description: Ljx-VCam 2.0 — iOS virtual camera with WebRTC WHEP / H.264 / SHM, 5-ring pipeline, calibrated screen face-light, and frosted-glass floating log overlay.
 Maintainer: Ljx

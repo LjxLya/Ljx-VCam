@@ -3020,6 +3020,15 @@ static BOOL VCamSampleLiveScreenColor(CGFloat nx, CGFloat ny, float *rgbaOut) {
         [NSString stringWithFormat:@"拷贝  %.1fms(峰%.1f) · %lld帧", blitMs, blitPeakMs, prepared],
         [NSString stringWithFormat:@"微等  均%.1fms · 命中%lld次", waitAvgMs, waitHits]
     ]];
+    if (VCamAppOptProfileIsBocom()) {
+        long long aeLuma = [runtime[@"simAEluma"] respondsToSelector:@selector(longLongValue)] ? [runtime[@"simAEluma"] longLongValue] : -1;
+        long long aeGain = [runtime[@"simAEgain"] respondsToSelector:@selector(longLongValue)] ? [runtime[@"simAEgain"] longLongValue] : -1;
+        long long aeFails = [runtime[@"simAEfails"] respondsToSelector:@selector(longLongValue)] ? [runtime[@"simAEfails"] longLongValue] : -1;
+        NSString *aeLumaText = (aeLuma >= 0) ? [NSString stringWithFormat:@"%lld", aeLuma] : @"—";
+        NSString *aeGainText = (aeGain >= 0) ? [NSString stringWithFormat:@"%.2f", aeGain / 100.0] : @"—";
+        NSString *aeFailsText = (aeFails >= 0) ? [NSString stringWithFormat:@"%lld", aeFails] : @"—";
+        [compactLines addObject:[NSString stringWithFormat:@"AE    亮度%@ · 增益%@ · 失采样%@", aeLumaText, aeGainText, aeFailsText]];
+    }
     if (rings.count > 0) {
         [compactLines addObject:[NSString stringWithFormat:@"─── 活跃缓冲环 (%lu/%ld) ───", (unsigned long)rings.count, ringMax]];
         for (id item in rings) {

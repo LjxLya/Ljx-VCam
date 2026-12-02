@@ -26,7 +26,7 @@ NSString * const VCamSaturationKey = @"Saturation";
 NSString * const VCamWarmthKey = @"Warmth";
 NSString * const VCamFlashReleaseEnabledKey = @"FlashReleaseEnabled";
 NSString * const VCamAppOptProfileKey = @"AppOptProfile";
-NSString * const VCamRuntimeVersion = @"2.0.2";
+NSString * const VCamRuntimeVersion = @"2.0.3";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
