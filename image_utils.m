@@ -3168,7 +3168,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    // replace the baseline hue almost entirely. Anything less and the source's\n"
             @"    // own warm skin tone survives the flash, and the B/R and G/R ratios the\n"
             @"    // chroma check reads collapse to nothing.\n"
-            @"    float dom = clamp(chroma * screenParams.w, 0.0, 0.95);\n"
+            @"    float dom = clamp(chroma * screenParams.w, 0.0, 0.88);\n"
             @"    vec3 lMaxC = vec3(max(max(lightCol.r, max(lightCol.g, lightCol.b)), 0.0001));\n"
             @"    vec3 lN = lightCol / lMaxC;\n"
             @"    // Dermal SLS: red reaches the dermis and comes back through multiple\n"
@@ -3194,7 +3194,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    sssLit *= clamp(sssLumaBase / sssLumaScat, 0.72, 1.55);\n"
             @"    vec3 sssLuma = vec3(dot(sssLit, lumaW));\n"
             @"    vec3 ambientLit = mix(sssLit, sssLuma * lN, dom);\n"
-            @"    vec3 diffuseAlbedo = mix(vec3(yLin), sssLit, 0.52);\n"
+            @"    vec3 diffuseAlbedo = mix(vec3(yLin), sssLit, 0.72);\n"
             @"    // Haemoglobin absorbs green, so the vascular beds (nasal wings, apples of\n"
             @"    // the cheeks, lower lip) lose green gain locally under a green flash.\n"
             @"    float hemoMap = exp(-(((uv.x + 0.18) * (uv.x + 0.18)) / 0.012 + ((uv.y + 0.02) * (uv.y + 0.02)) / 0.030))\n"
@@ -3202,7 +3202,7 @@ static CIKernel *VCamScreenFaceLightKernel(void) {
             @"    hemoMap += 0.7 * exp(-((uv.x * uv.x) / 0.010 + ((uv.y + 0.30) * (uv.y + 0.30)) / 0.012));\n"
             @"    hemoMap = clamp(hemoMap, 0.0, 1.2);\n"
             @"    vec3 hemoVec = vec3(1.0, 1.0 - 0.42 * clamp(hemoMap, 0.0, 1.0) * pheno.z, 1.0);\n"
-            @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.045) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
+            @"    vec3 effectiveAlbedo = diffuseAlbedo + vec3(0.025) * darkProtect * (0.45 + 0.55 * skinHueMask);\n"
             @"    vec3 diffuseAdd = effectiveAlbedo * lightCol * hemoVec * (litWeight * 0.18);\n"
             @"    vec3 vLocal = vec3(0.0, 0.0, 1.0);\n"
             @"    vec3 hLocal = normalize(lLocal + vLocal);\n"
@@ -3488,22 +3488,22 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
     CGFloat curveR = 1.0;
     CGFloat curveG = 1.0;
     CGFloat curveB = 1.0;
-    CGFloat sssAmount = 0.30;
+    CGFloat sssAmount = 0.12;
     CGFloat hemoAmount = 0.0;
     CGFloat specGain = 1.00;
     CGFloat ampScale = 0.80;
     if (chroma >= 0.40 && maxC > 0.02) {
         if (r >= g && r >= b) {
             // Red penetrates to the dermis: broad soft scatter, weak reflex.
-            curveR = 1.48; curveG = 0.70; curveB = 0.20;
+            curveR = 1.45; curveG = 0.40; curveB = 0.13;
             sssAmount = 1.00; hemoAmount = 0.0; specGain = 0.80; ampScale = 0.78;
         } else if (g >= r && g >= b) {
             // Green is eaten by haemoglobin: biggest reflectance loss, dullest reflex.
-            curveR = 0.20; curveG = 1.20; curveB = 0.32;
+            curveR = 0.18; curveG = 1.16; curveB = 0.28;
             sssAmount = 0.35; hemoAmount = 1.00; specGain = 0.55; ampScale = 1.00;
         } else {
             // Blue stops at the epidermis: tight scatter, strongest corneal reflex.
-            curveR = 0.20; curveG = 0.94; curveB = 1.34;
+            curveR = 0.18; curveG = 0.88; curveB = 1.30;
             sssAmount = 0.10; hemoAmount = 0.0; specGain = 1.30; ampScale = 1.10;
         }
     }
@@ -3556,7 +3556,7 @@ static CIImage *VCamApplyFaceLightToImage(CIImage *image,
             CIVector *lightColorLin = [CIVector vectorWithX:lightR Y:lightG Z:lightB W:chroma];
             // z = dielectric sheen gain (lower than the 0.04 pre-2.0.2 so a white
             // page stops breaking 200), w = dye strength ceiling inside the kernel.
-            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.55 Z:0.036 W:1.00];
+            CIVector *screenParams = [CIVector vectorWithX:gradStepPx Y:1.15 Z:0.036 W:1.00];
             CIVector *pheno = [CIVector vectorWithX:sssRadiusPx
                                                  Y:sssAmount
                                                  Z:hemoAmount
